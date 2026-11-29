@@ -454,13 +454,16 @@ test("/api/ask holds the chosen codebase for the run and releases it afterwards"
   let held = 0;
   let released = 0;
   const realHold = repos.hold.bind(repos);
-  repos.hold = (id: string) => {
-    const release = realHold(id);
-    if (!release) return undefined;
+  repos.hold = async (id: string) => {
+    const found = await realHold(id);
+    if (!found) return undefined;
     held++;
-    return () => {
-      released++;
-      release();
+    return {
+      ...found,
+      release: () => {
+        released++;
+        found.release();
+      },
     };
   };
   const m = await startHttpServer({ root, port: 0, rootFor: (id) => repos.rootFor(id) });
@@ -477,4 +480,100 @@ test("/api/ask holds the chosen codebase for the run and releases it afterwards"
   await (await post("/api/ask", { question: "q", repoId: repo.id })).text(); // no scripted turn left: errors
   assert.equal(held, 2);
   assert.equal(released, 2);
+});
+
+// ---------- third review: per-visitor limit and cancelling /api/repo ----------
+
+/** Wait (briefly) until cond() is true. */
+async function until(cond: () => boolean, ms = 2_000) {
+  const end = Date.now() + ms;
+  while (!cond()) {
+    if (Date.now() > end) throw new Error("timed out waiting");
+    await new Promise((r) => setTimeout(r, 5));
+  }
+}
+
+/**
+ * A registry whose opens wait until open() is called (or the request is cancelled), so
+ * tests can hold several /api/repo requests in progress. Records each request's signal.
+ */
+function gatedRepos() {
+  const signals: AbortSignal[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  const repos = {
+    choice: { local: true, github: true },
+    resolve: async (_location: string, o: { signal?: AbortSignal } = {}) => {
+      signals.push(o.signal!);
+      await new Promise<void>((resolve, reject) => {
+        gate.then(resolve);
+        o.signal?.addEventListener("abort", () => reject(new Error("cancelled")));
+      });
+      return { id: "00000000-0000-4000-8000-000000000001", name: "x", label: "x", kind: "local" };
+    },
+    hold: async () => undefined,
+    defaultRepo: () => ({ id: null, name: "x", label: "x", kind: "builtin" }),
+  } as unknown as RepoRegistry;
+  return { repos, signals, open: () => release() };
+}
+
+const openRepo = (base: string, headers: Record<string, string> = {}, signal?: AbortSignal) =>
+  fetch(`${base}/api/repo`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...headers },
+    body: JSON.stringify({ location: "acme/widgets" }),
+    signal,
+  });
+
+test("/api/repo limits how many opens one visitor can have in progress", async (t) => {
+  const g = gatedRepos();
+  const app = await startApp({ repos: g.repos, maxOpensPerVisitor: 1 });
+  t.after(() => new Promise((r) => app.server.close(r)));
+
+  const first = openRepo(app.base);
+  await until(() => g.signals.length === 1);
+  const second = await openRepo(app.base);
+  assert.equal(second.status, 429);
+  assert.match((await second.json()).error, /already opening a codebase/);
+  // Without trustProxyHops, a client-supplied X-Forwarded-For can't dodge the limit.
+  assert.equal((await openRepo(app.base, { "X-Forwarded-For": "198.51.100.9" })).status, 429);
+
+  g.open();
+  assert.equal((await first).status, 200);
+  // The finished open frees the visitor's place.
+  assert.equal((await openRepo(app.base)).status, 200);
+});
+
+test("/api/repo tells visitors apart by forwarded address only when told to trust the proxy", async (t) => {
+  const g = gatedRepos();
+  const app = await startApp({ repos: g.repos, maxOpensPerVisitor: 1, trustProxyHops: 1 });
+  t.after(() => new Promise((r) => app.server.close(r)));
+
+  const a = openRepo(app.base, { "X-Forwarded-For": "203.0.113.1" });
+  const b = openRepo(app.base, { "X-Forwarded-For": "203.0.113.2" });
+  await until(() => g.signals.length === 2); // two visitors, one open each: both accepted
+  assert.equal((await openRepo(app.base, { "X-Forwarded-For": "203.0.113.1" })).status, 429);
+  g.open();
+  assert.equal((await a).status, 200);
+  assert.equal((await b).status, 200);
+});
+
+test("closing the page cancels its open and frees the visitor's place", async (t) => {
+  const g = gatedRepos();
+  const app = await startApp({ repos: g.repos, maxOpensPerVisitor: 1 });
+  t.after(() => new Promise((r) => app.server.close(r)));
+
+  const leave = new AbortController();
+  const abandoned = openRepo(app.base, {}, leave.signal).catch(() => undefined);
+  await until(() => g.signals.length === 1);
+  assert.equal(g.signals[0].aborted, false);
+  leave.abort(); // the browser goes away mid-download
+  await until(() => g.signals[0].aborted);
+  await abandoned;
+
+  // The cancelled open no longer counts against the visitor.
+  const next = openRepo(app.base);
+  await until(() => g.signals.length === 2);
+  g.open();
+  assert.equal((await next).status, 200);
 });

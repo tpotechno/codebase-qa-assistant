@@ -38,6 +38,16 @@ export interface WebAppDeps {
   openTools: (repoId?: string) => Promise<ToolProvider>;
   /** Lets the person choose which codebase to ask about. Unset: only the built-in repo. */
   repos?: RepoRegistry;
+  /**
+   * How many reverse proxies sit in front of the app (Express's "trust proxy" hop count),
+   * e.g. 1 behind Azure Container Apps ingress. Only used to tell anonymous visitors apart
+   * for the /api/repo limit (req.ip then comes from X-Forwarded-For). Unset: req.ip is the
+   * connecting address; behind a proxy that is the proxy, so anonymous visitors share one
+   * limit (stricter, never looser). Signed-in users are always told apart by login.
+   */
+  trustProxyHops?: number;
+  /** Opens (/api/repo) one visitor may have in progress at once. Default 2. */
+  maxOpensPerVisitor?: number;
   /** MCP server the review agent connects to. */
   mcp: { url: string; token?: string };
   /** Hosts (host:port) the server answers to. Requests with any other Host are rejected. */
@@ -327,6 +337,9 @@ const badRequest = (res: Response, error: z.ZodError | Error) =>
 export function createWebApp(deps: WebAppDeps): Express {
   const app = express();
   app.disable("x-powered-by");
+  // Only affects req.ip (and so the per-visitor limit below). The Host check reads the Host
+  // header itself, so trusting X-Forwarded-Host here can't loosen it.
+  if (deps.trustProxyHops) app.set("trust proxy", deps.trustProxyHops);
   app.use(securityHeaders);
   // Health checks come from the hosting platform by IP, so they are answered before the Host check.
   app.get("/healthz", (_req, res) => {
@@ -363,36 +376,67 @@ export function createWebApp(deps: WebAppDeps): Express {
     });
   });
 
+  // Opens in progress per visitor: a signed-in login, or else the client address.
+  const opening = new Map<string, number>();
+  const maxOpens = deps.maxOpensPerVisitor ?? 2;
+
   // Open a codebase: validates the location against the server's policy and, for GitHub,
   // downloads it (which can take a while). The answer's id is sent with each question.
   app.post("/api/repo", async (req, res) => {
     if (!deps.repos) return res.status(403).json({ error: "This server only answers about its own repository." });
     const parsed = repoBody.safeParse(req.body);
     if (!parsed.success) return badRequest(res, parsed.error);
+
+    // Per-visitor limit: the registry's download slots and queue are shared by everyone, so
+    // one visitor asking for many repos at once can't take them all. Two (not one), so a
+    // person who cancels and immediately retries isn't refused while the first request is
+    // still winding down.
+    const visitor = (res.locals.user as string | undefined) ?? req.ip ?? "unknown";
+    const mine = opening.get(visitor) ?? 0;
+    if (mine >= maxOpens) {
+      return res.status(429).json({ error: "You're already opening a codebase. Wait for it to finish." });
+    }
+    opening.set(visitor, mine + 1);
+
+    // The person can give up (close the page, or pick another codebase). Then their wait
+    // ends, and a download nobody else wants is stopped instead of holding a slot until it
+    // times out. "close" also fires after a normal response; writableFinished tells them apart.
+    const cancel = new AbortController();
+    res.on("close", () => {
+      if (!res.writableFinished) cancel.abort();
+    });
     try {
-      res.json(await deps.repos.resolve(parsed.data.location));
+      res.json(await deps.repos.resolve(parsed.data.location, { signal: cancel.signal }));
     } catch (e) {
+      if (cancel.signal.aborted) return; // the person left: there's no one to answer
       // RepoErrors are written for the person; anything else is unexpected, so log it.
       if (e instanceof RepoError) return res.status(e.status).json({ error: e.message });
       console.error(`Opening a repository failed: ${(e as Error).message}`);
       res.status(500).json({ error: "Could not open that codebase." });
+    } finally {
+      const left = (opening.get(visitor) ?? 1) - 1;
+      if (left > 0) opening.set(visitor, left);
+      else opening.delete(visitor);
     }
   });
 
   app.post("/api/ask", async (req, res) => {
     const parsed = askBody.safeParse(req.body);
     if (!parsed.success) return badRequest(res, parsed.error);
-    // Check the chosen repo before opening the stream, so an expired id is a plain 404.
+    // Check the chosen repo before opening the stream, so an expired id is a plain 404. The
+    // check also takes a hold for the whole run, so a download for someone else can't evict
+    // its clone while this question is still reading it (released in finally, or below).
     const { repoId } = parsed.data;
-    const chosen = repoId ? deps.repos?.lookup(repoId) : undefined;
+    const chosen = repoId ? await deps.repos?.hold(repoId) : undefined;
     if (repoId && !chosen) {
       return res.status(404).json({ error: "That codebase is no longer open. Load it again." });
     }
-    if (!claimRun(res)) return;
+    if (!claimRun(res)) {
+      chosen?.release();
+      return;
+    }
 
-    // Hold the chosen codebase for the whole run, so a download for someone else can't
-    // evict its clone while this question is still reading it.
-    const release = repoId ? deps.repos?.hold(repoId) : undefined;
+    const release = chosen?.release;
     const { send, fail, end, abort } = openStream(req, res, runTimeoutMs);
     let tools: ToolProvider | undefined;
     try {

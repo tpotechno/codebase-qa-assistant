@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
-import { existsSync } from "node:fs";
+import type { Stats } from "node:fs";
 import os from "node:os";
+import { performance } from "node:perf_hooks";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -33,6 +34,11 @@ export interface RepoPolicy {
   allowPrivate: boolean;
   /** Largest repo to open, in MB (GitHub's reported size, and the checkout on disk). */
   maxRepoMb: number;
+  /**
+   * Most files and folders a checkout may have. Bytes alone don't bound the work: a repo of
+   * many tiny files is cheap on disk but expensive to measure and to search.
+   */
+  maxRepoFiles: number;
   /** Total disk the clone cache may use, in MB; least recently used clones go first. */
   cacheMaxMb: number;
   maxConcurrentClones: number;
@@ -50,11 +56,37 @@ export interface RepoPolicy {
 const MB = 1024 * 1024;
 
 /** Defaults per mode; see docs/repo_selection_design.md for the reasoning. */
-const DEFAULTS: Record<RepoMode, { maxRepoMb: number; cacheMaxMb: number; clones: number; waitMs: number; queued: number; timeoutMs: number }> = {
-  local: { maxRepoMb: 500, cacheMaxMb: 2_000, clones: 2, waitMs: 120_000, queued: 4, timeoutMs: 120_000 },
-  hosted: { maxRepoMb: 200, cacheMaxMb: 1_000, clones: 1, waitMs: 60_000, queued: 4, timeoutMs: 120_000 },
-  demo: { maxRepoMb: 50, cacheMaxMb: 500, clones: 1, waitMs: 30_000, queued: 3, timeoutMs: 60_000 },
+const DEFAULTS: Record<RepoMode, { maxRepoMb: number; maxFiles: number; cacheMaxMb: number; clones: number; waitMs: number; queued: number; timeoutMs: number }> = {
+  local: { maxRepoMb: 500, maxFiles: 200_000, cacheMaxMb: 2_000, clones: 2, waitMs: 120_000, queued: 4, timeoutMs: 120_000 },
+  hosted: { maxRepoMb: 200, maxFiles: 100_000, cacheMaxMb: 1_000, clones: 1, waitMs: 60_000, queued: 4, timeoutMs: 120_000 },
+  demo: { maxRepoMb: 50, maxFiles: 50_000, cacheMaxMb: 500, clones: 1, waitMs: 30_000, queued: 3, timeoutMs: 60_000 },
 };
+
+/**
+ * Where clones go when REPO_CACHE_DIR isn't set: a per-user cache folder, not the shared
+ * system temp folder, so another account on the same machine can't create or plant files
+ * in it ahead of time. Windows: %LOCALAPPDATA%\codebase-qa\repos (private to the user);
+ * elsewhere: $XDG_CACHE_HOME or ~/.cache, then codebase-qa/repos. ensureCache still checks
+ * the folder's owner and permissions, whichever folder is used.
+ */
+export function defaultCacheDir(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  home: string = os.homedir(),
+): string {
+  if (platform === "win32") {
+    const base = env.LOCALAPPDATA?.trim() || (home && path.win32.join(home, "AppData", "Local"));
+    if (base) return path.win32.join(base, "codebase-qa", "repos");
+  } else {
+    // The XDG spec says a relative XDG_CACHE_HOME is invalid and must be ignored.
+    const xdg = env.XDG_CACHE_HOME?.trim();
+    const base = xdg && path.posix.isAbsolute(xdg) ? xdg : home && path.posix.join(home, ".cache");
+    if (base) return path.posix.join(base, "codebase-qa", "repos");
+  }
+  // No home folder at all (rare, e.g. a locked-down service account): a temp folder with
+  // the user's id in its name. The ownership check in ensureCache still applies.
+  return path.join(os.tmpdir(), `codebase-qa-repos-${process.getuid?.() ?? "user"}`);
+}
 
 /** A whole number above zero from the environment; unset or blank means the fallback. */
 export function parsePositiveInt(raw: string | undefined, fallback: number, name: string): number {
@@ -69,7 +101,7 @@ export function parsePositiveInt(raw: string | undefined, fallback: number, name
  *   REPO_ALLOWED_ROOTS  comma-separated folders local paths must be inside (local: optional;
  *                       hosted: local folders are off unless this is set; demo: always off)
  *   REPO_ALLOW_GITHUB   "false" turns GitHub cloning off
- *   REPO_MAX_MB, REPO_CACHE_MAX_MB, REPO_CACHE_DIR
+ *   REPO_MAX_MB, REPO_MAX_FILES, REPO_CACHE_MAX_MB, REPO_CACHE_DIR (see defaultCacheDir)
  */
 export function repoPolicyFromEnv(mode: RepoMode, env: NodeJS.ProcessEnv = process.env): RepoPolicy {
   const d = DEFAULTS[mode];
@@ -90,12 +122,13 @@ export function repoPolicyFromEnv(mode: RepoMode, env: NodeJS.ProcessEnv = proce
     // The public demo has no token and must not be able to reach private code anyway.
     allowPrivate: mode !== "demo",
     maxRepoMb: parsePositiveInt(env.REPO_MAX_MB, d.maxRepoMb, "REPO_MAX_MB"),
+    maxRepoFiles: parsePositiveInt(env.REPO_MAX_FILES, d.maxFiles, "REPO_MAX_FILES"),
     cacheMaxMb: parsePositiveInt(env.REPO_CACHE_MAX_MB, d.cacheMaxMb, "REPO_CACHE_MAX_MB"),
     maxConcurrentClones: d.clones,
     cloneWaitMs: d.waitMs,
     maxQueuedClones: d.queued,
     cloneTimeoutMs: d.timeoutMs,
-    cacheDir: path.resolve(env.REPO_CACHE_DIR?.trim() || path.join(os.tmpdir(), "codebase-qa-repos")),
+    cacheDir: path.resolve(env.REPO_CACHE_DIR?.trim() || defaultCacheDir(env)),
   };
 }
 
@@ -258,9 +291,27 @@ export interface RepoRegistryOptions {
    * public demo, where every visitor shares one unauthenticated rate limit (60 an hour).
    */
   lookupTtlMs?: number;
-  /** How often the disk watchdog measures a running clone. Default 1 second. */
+  /**
+   * How often the disk watchdog measures a running clone, at the least. Default 1 second;
+   * it backs off when measuring takes longer (see clone).
+   */
   watchIntervalMs?: number;
+  /**
+   * The user id the cache folder and its clones must belong to. Default: this process's
+   * (process.getuid()); undefined on Windows, where there are no uids and the per-user
+   * default folder is already private. Injectable so tests can simulate another owner.
+   */
+  uid?: number;
   now?: () => number;
+}
+
+/** One GitHub download in progress, shared by everyone who asked for the same commit. */
+interface Download {
+  work: Promise<{ dir: string; sha: string }>;
+  /** Stops git (or the wait for a slot) once nobody is waiting for the result any more. */
+  stop: AbortController;
+  /** Requests still waiting for this download. */
+  followers: number;
 }
 
 const MAX_IDS = 200;
@@ -281,10 +332,11 @@ export class RepoRegistry {
   private readonly byId = new Map<string, Entry>();
   private readonly idByRoot = new Map<string, string>();
   private readonly clones = new Map<string, Clone>();
-  private readonly inFlight = new Map<string, Promise<{ dir: string; sha: string }>>();
+  private readonly inFlight = new Map<string, Download>();
   private readonly lookups = new Map<string, { at: number; lookup: Promise<Lookup> }>();
   private readonly lookupTtlMs: number;
   private readonly watchIntervalMs: number;
+  private readonly uid: number | undefined;
   private activeClones = 0;
   /** Downloads waiting for a slot, oldest first; each is resolved when one frees up. */
   private readonly waiting: Array<() => void> = [];
@@ -299,6 +351,7 @@ export class RepoRegistry {
     this.idTtlMs = opts.idTtlMs ?? 6 * 60 * 60_000;
     this.lookupTtlMs = opts.lookupTtlMs ?? 5 * 60_000;
     this.watchIntervalMs = opts.watchIntervalMs ?? 1_000;
+    this.uid = "uid" in opts ? opts.uid : process.getuid?.();
   }
 
   /** What the UI may offer: folders, GitHub repos, or neither. */
@@ -312,7 +365,16 @@ export class RepoRegistry {
   }
 
   /** The root and info for an id from resolve(), or undefined if it's unknown or expired. */
-  lookup(id: string): { root: string; info: RepoInfo } | undefined {
+  async lookup(id: string): Promise<{ root: string; info: RepoInfo } | undefined> {
+    return this.find(id, false);
+  }
+
+  /**
+   * lookup, optionally taking a hold. The hold is taken in the same synchronous step as the
+   * final check, so eviction (which also checks holds synchronously, before it deletes
+   * anything) can never slip in between "the folder is there" and "it is held".
+   */
+  private async find(id: string, takeHold: boolean): Promise<{ root: string; info: RepoInfo } | undefined> {
     const entry = this.byId.get(id);
     if (!entry) return undefined;
     if (this.now() - entry.lastUsed >= this.idTtlMs) {
@@ -322,8 +384,12 @@ export class RepoRegistry {
     // The folder may have gone: deleted by another process sharing the cache, an OS temp
     // cleaner, or a person removing a local folder. Treat the id as expired, so the person
     // is asked to open the codebase again instead of every tool failing with "could not
-    // read". (A quick stat; this runs once per request, not per file.)
-    if (!existsSync(entry.root)) {
+    // read". The check is an async stat, so a slow disk (e.g. a network share under
+    // REPO_ALLOWED_ROOTS) delays only this request, never the whole server.
+    const present = await exists(entry.root);
+    // Something else may have changed the id while the stat ran (evicted, expired, replaced).
+    if (this.byId.get(id) !== entry) return undefined;
+    if (!present) {
       this.forget(id);
       this.clones.delete(entry.root);
       return undefined;
@@ -331,39 +397,46 @@ export class RepoRegistry {
     entry.lastUsed = this.now();
     const clone = this.clones.get(entry.root);
     if (clone) clone.lastUsed = entry.lastUsed; // keeps a clone in use from being evicted first
+    if (takeHold) this.holds.set(entry.root, (this.holds.get(entry.root) ?? 0) + 1);
     return { root: entry.root, info: entry.info };
   }
 
   /**
-   * Keep a codebase from being evicted while something uses it, e.g. for the length of
-   * one Ask run (an agent loop can outlast newer downloads that would otherwise push its
-   * clone out of the cache). Returns the release function, to call exactly once when done
-   * (extra calls do nothing), or undefined if the id is unknown or expired.
+   * Look up an id and keep its codebase from being evicted while something uses it, e.g.
+   * for the length of one Ask run (an agent loop can outlast newer downloads that would
+   * otherwise push its clone out of the cache). Returns the root and info with a release
+   * function to call when done (extra calls do nothing), or undefined if the id is unknown
+   * or expired. Checking and holding are one step, so nothing can evict the clone between them.
    */
-  hold(id: string): (() => void) | undefined {
-    const found = this.lookup(id);
+  async hold(id: string): Promise<{ root: string; info: RepoInfo; release: () => void } | undefined> {
+    const found = await this.find(id, true); // the hold is already taken when this returns
     if (!found) return undefined;
     const root = found.root;
-    this.holds.set(root, (this.holds.get(root) ?? 0) + 1);
     let released = false;
-    return () => {
+    const release = () => {
       if (released) return;
       released = true;
       const left = (this.holds.get(root) ?? 1) - 1;
       if (left > 0) this.holds.set(root, left);
       else this.holds.delete(root);
     };
+    return { ...found, release };
   }
 
   /** Just the root, for the MCP server's /mcp/<id> route. */
-  rootFor(id: string): string | undefined {
-    return this.lookup(id)?.root;
+  async rootFor(id: string): Promise<string | undefined> {
+    return (await this.lookup(id))?.root;
   }
 
-  /** Turn what the person typed into a confined root and an id for it. Throws RepoError. */
-  async resolve(input: string): Promise<RepoInfo> {
+  /**
+   * Turn what the person typed into a confined root and an id for it. Throws RepoError.
+   * `signal`: the person gave up (e.g. closed the page). Their wait ends at once, and a
+   * download nobody else is waiting for is stopped (see follow).
+   */
+  async resolve(input: string, opts: { signal?: AbortSignal } = {}): Promise<RepoInfo> {
     const loc = parseLocation(input);
-    const { root, info } = loc.kind === "local" ? await this.resolveLocal(loc.path) : await this.resolveGitHub(loc);
+    if (opts.signal?.aborted) throw cancelledError();
+    const { root, info } = loc.kind === "local" ? await this.resolveLocal(loc.path) : await this.resolveGitHub(loc, opts.signal);
     return this.register(root, info);
   }
 
@@ -386,13 +459,16 @@ export class RepoRegistry {
     return { root: real, info: { name: path.basename(real) || real, label: real, kind: "local" } };
   }
 
-  private async resolveGitHub(loc: { owner: string; repo: string; ref?: string }): Promise<{ root: string; info: Omit<RepoInfo, "id"> }> {
+  private async resolveGitHub(loc: { owner: string; repo: string; ref?: string }, signal?: AbortSignal): Promise<{ root: string; info: Omit<RepoInfo, "id"> }> {
     if (!this.policy.allowGitHub) throw new RepoError(403, "This server doesn't open GitHub repositories.");
 
     // 1 and 2: what GitHub says about the repo and branch (cached briefly, see lookupGitHub).
     // The policy checks run on every request, cached or not, so a cached answer can't
     // bypass them.
     const { meta, branch, sha } = await this.lookupGitHub(loc);
+    // The lookup is two short API calls, shared with other visitors, so it isn't cancelled
+    // midway; but a person who left during it doesn't start a download.
+    if (signal?.aborted) throw cancelledError();
     if (meta.private && !this.policy.allowPrivate) {
       throw new RepoError(403, "Only public repositories can be opened here.");
     }
@@ -405,7 +481,7 @@ export class RepoRegistry {
 
     // 3. Clone (or reuse). GitHub's canonical owner/repo casing names the folder.
     const [owner, repo] = meta.fullName.split("/");
-    const clone = await this.checkout(owner ?? loc.owner, repo ?? loc.repo, branch, sha);
+    const clone = await this.checkout(owner ?? loc.owner, repo ?? loc.repo, branch, sha, signal);
     return {
       root: clone.dir,
       info: { name: meta.fullName, label: `${meta.fullName}@${branch}`, kind: "github", sha: clone.sha, url: meta.url },
@@ -491,19 +567,26 @@ export class RepoRegistry {
    * older than an hour are abandoned downloads and are removed; newer ones may belong to a
    * download still running elsewhere. Only names this code creates are touched, in case
    * REPO_CACHE_DIR points somewhere shared.
+   *
+   * Cache hits are keyed by folder name alone, so whoever can write in the cache folder
+   * could plant a fake "clone". The folder is therefore created private (0700) and refused
+   * unless it is a real folder (not a link) owned by this user; a folder we own with looser
+   * permissions is tightened. Only entries owned by this user are adopted, and links never are.
    */
   private ensureCache(): Promise<void> {
     this.cacheReady ??= (async () => {
       const dir = this.policy.cacheDir;
-      await fs.mkdir(dir, { recursive: true });
+      await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+      await this.checkCacheDir(dir);
       for (const name of await fs.readdir(dir)) {
         const full = path.join(dir, name);
-        const stat = await fs.stat(full).catch(() => undefined);
-        if (!stat?.isDirectory()) continue;
+        // lstat, not stat: a link named like a clone is neither followed nor adopted.
+        const stat = await fs.lstat(full).catch(() => undefined);
+        if (!stat?.isDirectory() || !this.ownedByUs(stat)) continue;
         if (/^\.tmp-/.test(name)) {
           if (this.now() - stat.mtimeMs > 60 * 60_000) await fs.rm(full, { recursive: true, force: true });
         } else if (/__[0-9a-f]{12}$/.test(name)) {
-          this.clones.set(full, { dir: full, bytes: await dirSize(full), lastUsed: stat.mtimeMs });
+          this.clones.set(full, { dir: full, bytes: (await measure(full)).bytes, lastUsed: stat.mtimeMs });
         }
       }
       await fs.writeFile(this.emptyGitConfig, "");
@@ -516,7 +599,24 @@ export class RepoRegistry {
     return this.cacheReady;
   }
 
-  private async checkout(owner: string, repo: string, branch: string, sha: string): Promise<{ dir: string; sha: string }> {
+  /** Refuse a cache folder that someone other than this user could have prepared. */
+  private async checkCacheDir(dir: string): Promise<void> {
+    const stat = await fs.lstat(dir);
+    const refuse = (why: string) =>
+      new Error(`The clone cache folder ${dir} can't be used: ${why}. Set REPO_CACHE_DIR to a folder only this server's user can write to.`);
+    if (stat.isSymbolicLink()) throw refuse("it is a link (or junction) to somewhere else");
+    if (!stat.isDirectory()) throw refuse("it is not a folder");
+    if (!this.ownedByUs(stat)) throw refuse("it belongs to another user");
+    // Ours, but others may write to it (it existed before, or the umask widened mkdir's mode).
+    if (this.uid !== undefined && (stat.mode & 0o077) !== 0) await fs.chmod(dir, 0o700);
+  }
+
+  /** True when this user owns the entry. Always true where there are no uids (Windows). */
+  private ownedByUs(stat: Stats): boolean {
+    return this.uid === undefined || stat.uid === this.uid;
+  }
+
+  private async checkout(owner: string, repo: string, branch: string, sha: string, signal?: AbortSignal): Promise<{ dir: string; sha: string }> {
     await this.ensureCache();
     const dir = cloneDir(this.policy.cacheDir, owner, repo, sha);
     const hit = this.clones.get(dir);
@@ -530,32 +630,83 @@ export class RepoRegistry {
       this.clones.delete(dir);
     }
     // Two people loading the same repo at once share one download (including its wait for
-    // a slot, since the promise is registered before waiting).
-    const pending = this.inFlight.get(dir);
-    if (pending) return pending;
+    // a slot, since the download is registered before waiting).
+    let download = this.inFlight.get(dir);
+    if (!download) {
+      // Note on the two commits: `dir` (the key for cache hits and for sharing a download)
+      // is named from the commit the API reported. If the branch moves before git runs,
+      // clone() stores the newer commit under its own name instead. That's still correct:
+      // the next lookup (once the cached lookup expires) reports the newer commit and finds
+      // that folder.
+      const stop = new AbortController();
+      const work = (async () => {
+        await this.acquireCloneSlot(stop.signal);
+        try {
+          return await this.clone(owner, repo, branch, stop.signal);
+        } finally {
+          this.releaseCloneSlot();
+        }
+      })();
+      const d: Download = { work, stop, followers: 0 };
+      // Forget the download once it settles (unless an abandoned one was already replaced).
+      // Its result reaches the followers through follow(); this branch only cleans up.
+      work.finally(() => {
+        if (this.inFlight.get(dir) === d) this.inFlight.delete(dir);
+      }).catch(() => {});
+      this.inFlight.set(dir, d);
+      download = d;
+    }
+    return this.follow(download, dir, signal);
+  }
 
-    // Note on the two commits: `dir` (the key for cache hits and for sharing a download) is
-    // named from the commit the API reported. If the branch moves before git runs, clone()
-    // stores the newer commit under its own name instead. That's still correct: the next
-    // lookup (once the cached lookup expires) reports the newer commit and finds that folder.
-    const work = (async () => {
-      await this.acquireCloneSlot();
-      try {
-        return await this.clone(owner, repo, branch);
-      } finally {
-        this.releaseCloneSlot();
-      }
-    })().finally(() => this.inFlight.delete(dir));
-    this.inFlight.set(dir, work);
-    return work;
+  /**
+   * Wait for a shared download on behalf of one request. If the request is cancelled, only
+   * its own wait ends; the download carries on for anyone else waiting. When the last
+   * follower leaves, the download is stopped: git is killed (or its wait for a slot is
+   * dropped), so an abandoned request doesn't keep a slot busy until the clone times out.
+   * A request without a signal (the CLI) never leaves, so its download always finishes.
+   */
+  private follow(d: Download, dir: string, signal?: AbortSignal): Promise<{ dir: string; sha: string }> {
+    d.followers++;
+    return new Promise((resolve, reject) => {
+      let left = false;
+      const leave = () => {
+        if (left) return false;
+        left = true;
+        d.followers--;
+        signal?.removeEventListener("abort", onAbort);
+        return true;
+      };
+      const onAbort = () => {
+        if (!leave()) return;
+        reject(cancelledError());
+        if (d.followers === 0) {
+          // Unlist it first, so a new request for this repo starts a fresh download rather
+          // than joining one that is being stopped.
+          if (this.inFlight.get(dir) === d) this.inFlight.delete(dir);
+          d.stop.abort();
+        }
+      };
+      d.work.then(
+        (v) => {
+          if (leave()) resolve(v);
+        },
+        (e) => {
+          if (leave()) reject(e);
+        },
+      );
+      if (signal?.aborted) onAbort();
+      else signal?.addEventListener("abort", onAbort, { once: true });
+    });
   }
 
   /**
    * Wait for one of the maxConcurrentClones download slots. Waits up to cloneWaitMs, behind
    * at most maxQueuedClones others; beyond that, the person is told to try again (429)
-   * rather than left waiting indefinitely.
+   * rather than left waiting indefinitely. A stopped download leaves the queue at once.
    */
-  private acquireCloneSlot(): Promise<void> {
+  private acquireCloneSlot(signal: AbortSignal): Promise<void> {
+    if (signal.aborted) return Promise.reject(cancelledError());
     if (this.activeClones < this.policy.maxConcurrentClones) {
       this.activeClones++;
       return Promise.resolve();
@@ -563,17 +714,28 @@ export class RepoRegistry {
     const busy = () => new RepoError(429, "Other repositories are downloading. Try again in a moment.");
     if (this.waiting.length >= this.policy.maxQueuedClones) return Promise.reject(busy());
     return new Promise((resolve, reject) => {
-      const take = () => {
+      // Leave the queue however the wait ends: a slot, the time limit, or being stopped.
+      const leave = () => {
         clearTimeout(timer);
-        resolve(); // the releasing download hands its slot straight over (activeClones unchanged)
-      };
-      const timer = setTimeout(() => {
+        signal.removeEventListener("abort", onAbort);
         const i = this.waiting.indexOf(take);
         if (i !== -1) this.waiting.splice(i, 1);
-        reject(busy());
-      }, this.policy.cloneWaitMs);
+      };
+      const take = () => {
+        leave();
+        resolve(); // the releasing download hands its slot straight over (activeClones unchanged)
+      };
+      const onAbort = () => {
+        leave();
+        reject(cancelledError());
+      };
       // Not unref'd: a download waiting for a slot is real pending work, and the timer must
       // fire (with a 429) even if nothing else is keeping the process alive.
+      const timer = setTimeout(() => {
+        leave();
+        reject(busy());
+      }, this.policy.cloneWaitMs);
+      signal.addEventListener("abort", onAbort, { once: true });
       this.waiting.push(take);
     });
   }
@@ -584,35 +746,56 @@ export class RepoRegistry {
     else this.activeClones--;
   }
 
-  private async clone(owner: string, repo: string, branch: string): Promise<{ dir: string; sha: string }> {
+  private async clone(owner: string, repo: string, branch: string, cancel: AbortSignal): Promise<{ dir: string; sha: string }> {
     const cacheDir = this.policy.cacheDir;
     // Clone into a temporary name and rename at the end, so a half-finished clone is never used.
     const tmp = path.join(cacheDir, `.tmp-${randomUUID()}`);
     const env = this.gitEnv();
     const timeoutMs = this.policy.cloneTimeoutMs;
+    const { maxRepoMb, maxRepoFiles } = this.policy;
+
+    // One way to stop git, with the reason kept so the error says why.
+    const stop = new AbortController();
+    let stopped: StopReason | undefined;
+    const halt = (why: StopReason) => {
+      if (stop.signal.aborted) return;
+      stopped = why;
+      stop.abort();
+    };
+    // Everyone waiting for this download gave up (see follow).
+    const onCancel = () => halt("cancelled");
+    if (cancel.aborted) onCancel();
+    else cancel.addEventListener("abort", onCancel, { once: true });
+
     // Disk watchdog: GitHub's reported size can be wrong or out of date, and the checkout
     // is often bigger than the compressed history. So the folder is measured while git runs
     // and git is stopped as soon as it passes twice the cap (the checkout plus a shallow
-    // history), instead of finding out only once everything is on disk. On a 1 GiB replica
-    // this is what keeps one oversized repo from filling the disk.
-    const watchdog = new AbortController();
-    const diskLimit = 2 * this.policy.maxRepoMb * MB;
-    let tooBig = false;
-    let measuring = false;
-    const watch = setInterval(() => {
-      if (measuring) return; // a slow measurement must not overlap the next one
-      measuring = true;
-      dirSize(tmp)
-        .catch(() => 0) // files come and go while git works; the next tick measures again
-        .then((bytes) => {
-          if (bytes > diskLimit && !watchdog.signal.aborted) {
-            tooBig = true;
-            watchdog.abort();
-          }
-        })
-        .finally(() => (measuring = false));
-    }, this.watchIntervalMs);
-    watch.unref();
+    // history) or the file limit, instead of finding out only once everything is on disk.
+    // On a 1 GiB replica this is what keeps one oversized repo from filling the disk.
+    //
+    // Measuring walks the folder, so its cost grows with the file count. Two things keep it
+    // bounded: the walk stops counting past the file limit (so it never lists more than
+    // maxRepoFiles entries), and the next measurement waits at least twice as long as the
+    // last one took. A repo of many tiny files then can't turn the watchdog into constant
+    // disk traffic: at most about a third of the time is spent measuring.
+    const diskLimit = 2 * maxRepoMb * MB;
+    let watching = true;
+    let timer: NodeJS.Timeout | undefined;
+    const schedule = (ms: number) => {
+      timer = setTimeout(() => void measureOnce(), ms);
+      timer.unref(); // the clone itself keeps the process alive, not its watchdog
+    };
+    const measureOnce = async () => {
+      const started = performance.now();
+      // Files come and go while git works, so a failed walk is simply retried next time.
+      const m = await measure(tmp, maxRepoFiles).catch(() => undefined);
+      if (!watching) return; // git finished while this walk ran
+      if (m && m.bytes > diskLimit) return halt("size");
+      if (m && m.entries > maxRepoFiles) return halt("files");
+      schedule(Math.max(this.watchIntervalMs, 2 * (performance.now() - started)));
+    };
+    schedule(this.watchIntervalMs);
+
     try {
       // The URL is built here from validated names, so it is always https://github.com.
       // "--" ends the options, and the branch was validated not to start with "-".
@@ -624,29 +807,43 @@ export class RepoRegistry {
             "--branch", branch,
             "--", `https://github.com/${owner}/${repo}.git`, tmp,
           ],
-          { env, timeoutMs, signal: watchdog.signal },
+          { env, timeoutMs, signal: stop.signal },
         );
       } finally {
-        clearInterval(watch);
+        watching = false;
+        clearTimeout(timer);
+        cancel.removeEventListener("abort", onCancel);
       }
-      if (tooBig) throw tooBigError(owner, repo, this.policy.maxRepoMb);
+      if (stopped) throw stopError(stopped, owner, repo, this.policy);
       // The commit actually cloned (the branch may have moved since the API was asked).
       const sha = (await this.git([...safeGitConfig(this.noHooksDir), "rev-parse", "HEAD"], { cwd: tmp, env, timeoutMs })).trim();
       // History isn't needed (the tools skip .git anyway); dropping it saves most of the disk.
       await fs.rm(path.join(tmp, ".git"), { recursive: true, force: true });
 
-      const bytes = await dirSize(tmp);
-      if (bytes > this.policy.maxRepoMb * MB) {
-        throw new RepoError(413, `${owner}/${repo} is ${Math.ceil(bytes / MB)} MB checked out; this server opens repositories up to ${this.policy.maxRepoMb} MB.`);
+      // The final check, on the checkout alone. It stops counting past the file limit too.
+      const { bytes, entries } = await measure(tmp, maxRepoFiles);
+      if (entries > maxRepoFiles) throw tooManyFilesError(owner, repo, maxRepoFiles);
+      if (bytes > maxRepoMb * MB) {
+        throw new RepoError(413, `${owner}/${repo} is ${Math.ceil(bytes / MB)} MB checked out; this server opens repositories up to ${maxRepoMb} MB.`);
       }
 
       const dir = cloneDir(cacheDir, owner, repo, /^[0-9a-f]{40}$/.test(sha) ? sha : "0".repeat(40));
       await fs.rename(tmp, dir).catch(async (e) => {
-        // Already there (e.g. the branch moved onto a commit we have): keep the existing one.
-        // `bytes` below was measured on the temp copy we just removed; the existing folder is
-        // the same commit checked out the same way, so its size is the same.
-        await fs.rm(tmp, { recursive: true, force: true });
-        if (!(await exists(dir))) throw e;
+        // lstat, so a link with the clone's name is seen as a link, not as its target.
+        const there = await fs.lstat(dir).catch(() => undefined);
+        if (there?.isDirectory() && this.ownedByUs(there)) {
+          // Already there (e.g. the branch moved onto a commit we have): keep the existing
+          // one. `bytes` below was measured on the temp copy we just removed; the existing
+          // folder is the same commit checked out the same way, so its size is the same.
+          await fs.rm(tmp, { recursive: true, force: true });
+          return;
+        }
+        if (!there) throw e;
+        // Something that isn't one of our clones holds the name (a link, a file, another
+        // user's folder): never serve it. Remove it and put the fresh clone there instead.
+        // Removing a link removes only the link, never what it points to.
+        await fs.rm(dir, { recursive: there.isDirectory(), force: true });
+        await fs.rename(tmp, dir);
       });
       this.clones.set(dir, { dir, bytes, lastUsed: this.now() });
       await this.evict(dir);
@@ -654,8 +851,8 @@ export class RepoRegistry {
     } catch (e) {
       await fs.rm(tmp, { recursive: true, force: true }).catch(() => {});
       if (e instanceof RepoError) throw e;
-      // git stopped by the watchdog: report the size, not the abort.
-      if (tooBig) throw tooBigError(owner, repo, this.policy.maxRepoMb);
+      // git stopped on purpose: report why (size, file count, nobody waiting), not the abort.
+      if (stopped) throw stopError(stopped, owner, repo, this.policy);
       throw new RepoError(502, `Could not download ${owner}/${repo}: ${(e as Error).message}`);
     }
   }
@@ -668,12 +865,15 @@ export class RepoRegistry {
       if (total <= this.policy.cacheMaxMb * MB) break;
       // Never evict the clone just made, one still downloading, or one a running question holds.
       if (c.dir === keep || this.inFlight.has(c.dir) || (this.holds.get(c.dir) ?? 0) > 0) continue;
-      await fs.rm(c.dir, { recursive: true, force: true }).catch(() => {});
+      // Retire the clone and its id first, in the same synchronous step as the hold check
+      // above, then delete. A lookup whose stat finishes during the delete then sees the id
+      // is gone (find re-checks it), so nothing is handed a folder that is being removed.
+      // The UI asks the person to load it again.
       this.clones.delete(c.dir);
       total -= c.bytes;
-      // Ids for an evicted clone stop working; the UI then asks the person to load it again.
       const id = this.idByRoot.get(c.dir);
       if (id) this.forget(id);
+      await fs.rm(c.dir, { recursive: true, force: true }).catch(() => {});
     }
   }
 
@@ -705,9 +905,27 @@ function cloneDir(cacheDir: string, owner: string, repo: string, sha: string): s
   return path.join(cacheDir, `${owner}__${repo}__${sha.slice(0, 12)}`.toLowerCase());
 }
 
-/** A clone that grew past the size cap while downloading. */
-function tooBigError(owner: string, repo: string, maxRepoMb: number): RepoError {
-  return new RepoError(413, `${owner}/${repo} is bigger than this server allows (${maxRepoMb} MB); the download was stopped.`);
+/** Why a clone was stopped before git finished. */
+type StopReason = "size" | "files" | "cancelled";
+
+function stopError(why: StopReason, owner: string, repo: string, policy: RepoPolicy): RepoError {
+  if (why === "size") {
+    return new RepoError(413, `${owner}/${repo} is bigger than this server allows (${policy.maxRepoMb} MB); the download was stopped.`);
+  }
+  if (why === "files") return tooManyFilesError(owner, repo, policy.maxRepoFiles);
+  return cancelledError();
+}
+
+function tooManyFilesError(owner: string, repo: string, maxFiles: number): RepoError {
+  return new RepoError(413, `${owner}/${repo} has more than ${maxFiles.toLocaleString("en-US")} files and folders; this server opens repositories up to that many.`);
+}
+
+/**
+ * The person gave up waiting (closed the page or the request). 499 is the conventional
+ * "client closed request" status; there is normally no one left to send it to.
+ */
+function cancelledError(): RepoError {
+  return new RepoError(499, "Opening the codebase was cancelled.");
 }
 
 /** Map a GitHub API failure to something the person can act on, by its HTTP status. */
@@ -726,13 +944,27 @@ async function exists(p: string): Promise<boolean> {
   );
 }
 
-/** Bytes used by regular files under dir (symlinks are not followed). */
-async function dirSize(dir: string): Promise<number> {
-  let total = 0;
-  for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
-    const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) total += await dirSize(full);
-    else if (entry.isFile()) total += (await fs.lstat(full)).size;
+/**
+ * Bytes used by regular files under dir, and how many entries (files, folders, anything)
+ * it holds. Symlinks are counted but not followed. The walk stops as soon as it has seen
+ * more than maxEntries entries, so measuring a huge tree costs no more than measuring one
+ * just over the limit; `entries > maxEntries` then means "too many", and `bytes` is partial.
+ */
+async function measure(dir: string, maxEntries = Infinity): Promise<{ bytes: number; entries: number }> {
+  let bytes = 0;
+  let entries = 0;
+  // An explicit stack instead of recursion, so a very deep tree can't exhaust the call stack.
+  const pending = [dir];
+  while (pending.length) {
+    const current = pending.pop()!;
+    // opendir streams entries, so even one folder with millions of files is read only up
+    // to the limit (leaving the loop early closes the handle).
+    for await (const entry of await fs.opendir(current)) {
+      if (++entries > maxEntries) return { bytes, entries };
+      const full = path.join(current, entry.name);
+      if (entry.isDirectory()) pending.push(full);
+      else if (entry.isFile()) bytes += (await fs.lstat(full)).size;
+    }
   }
-  return total;
+  return { bytes, entries };
 }

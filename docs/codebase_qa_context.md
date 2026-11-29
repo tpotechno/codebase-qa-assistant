@@ -126,7 +126,7 @@ These are the security properties the project is built around. Don't weaken them
 
 - Every file path from a user or the model goes through `safeResolve()`. Nothing reads outside the repo root. `read_file` also checks the real path (`safeResolveReal`), so symlinks can't escape.
 - The repo root is chosen by the person through `/api/repo` (or `--repo`), never by the model. Tools never take a root.
-- GitHub repos are cloned defensively: `execFile` with no shell, https only, no symlinks, no hooks, no user or system git config, a stripped environment, and the token only as a header. See `src/repos.ts`.
+- GitHub repos are cloned defensively: `execFile` with no shell, https only, no symlinks, no hooks, no user or system git config, a stripped environment, and the token only as a header. Clones live in a private cache folder that must be owned by the server's user and not be a link. See `src/repos.ts`.
 - Every tool except `post_review` is read-only and keeps `readOnlyHint`.
 - `post_review` posts only a single COMMENT review. It's off by default and needs both `GITHUB_TOKEN` and `GITHUB_ALLOW_POST=true`.
 - The review agent never gets a write tool: no built-in tools, `dontAsk` mode, no local settings, a strict MCP config, and a sanitized environment (`agentEnv()`).
@@ -162,7 +162,9 @@ Locally, settings come from `.env` (copy `.env.example`). Values in `.env` overr
 | `REPO_ALLOWED_ROOTS` | — | Folders local paths must be inside. Unset locally: any folder. Hosted: local folders are off unless set. Demo: always off |
 | `REPO_ALLOW_GITHUB` | true | `false` stops opening GitHub repos |
 | `REPO_MAX_MB` / `REPO_CACHE_MAX_MB` | 500 / 2000 local, 200 / 1000 hosted, 50 / 500 demo | Largest repo, and the clone cache's disk cap |
-| `REPO_CACHE_DIR` | temp folder | Where clones live; `/tmp/codebase-qa-repos` in the image |
+| `REPO_MAX_FILES` | 200,000 local, 100,000 hosted, 50,000 demo | Most files and folders a checkout may have |
+| `REPO_CACHE_DIR` | per-user cache folder | Where clones live (must be owned by this user, not a link; made 0700); `/tmp/codebase-qa-repos` in the image |
+| `TRUST_PROXY_HOPS` | unset | Proxies in front of the web app (1 on Container Apps), so anonymous visitors each get their own `/api/repo` limit |
 
 ## 9. Everyday commands (PowerShell, from the repo root)
 
@@ -170,7 +172,7 @@ Locally, settings come from `.env` (copy `.env.example`). Values in `.env` overr
 |---|---|
 | Install | `npm install`, then `npm run web:install` |
 | Typecheck the backend | `npm run typecheck` |
-| Backend tests (120; 2 skip on Windows) | `npm test`; one file: `npx tsx --test test/tools.test.ts` |
+| Backend tests (133; 3 skip on Windows) | `npm test`; one file: `npx tsx --test test/tools.test.ts` |
 | Web tests (25) | `npm run web:test` |
 | Build the UI | `npm run web:build` |
 | Ask | `npm run ask -- "question"`; another codebase: `npm run ask -- --repo <folder or owner/repo> "question"` |

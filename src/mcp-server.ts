@@ -191,8 +191,9 @@ export interface HttpServerOptions extends McpServerOptions {
    * Look up the root for a repository the person chose (see repos.ts). When set, the
    * server also answers at POST /mcp/<id>, with the repo tools confined to that root. The
    * id is issued by the server's own registry; neither the client nor the model picks a path.
+   * May be async (the registry checks the folder still exists without blocking the server).
    */
-  rootFor?: (id: string) => string | undefined;
+  rootFor?: (id: string) => string | undefined | Promise<string | undefined>;
 }
 
 /**
@@ -238,8 +239,8 @@ export async function startHttpServer(opts: HttpServerOptions): Promise<{ server
   // caller can't probe which ids exist.
   if (opts.rootFor) {
     const rootFor = opts.rootFor;
-    app.post("/mcp/:repoId", bearerAuth(opts.token), (req, res) => {
-      const root = rootFor(String(req.params.repoId));
+    app.post("/mcp/:repoId", bearerAuth(opts.token), async (req, res) => {
+      const root = await rootFor(String(req.params.repoId));
       if (!root) {
         res.status(404).json({ jsonrpc: "2.0", error: { code: -32002, message: "Unknown or expired repository. Choose the codebase again." }, id: null });
         return;

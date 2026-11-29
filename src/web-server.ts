@@ -8,7 +8,7 @@ import { startHttpServer } from "./mcp-server.ts";
 import { GitHubClient } from "./github.ts";
 import { mcpToolProvider } from "./tool-provider.ts";
 import { repoRoot } from "./tools.ts";
-import { RepoRegistry, repoPolicyFromEnv } from "./repos.ts";
+import { RepoRegistry, parsePositiveInt, repoPolicyFromEnv } from "./repos.ts";
 import { parseBudget } from "./review.ts";
 import { createWebApp, parseList, parsePort } from "./web-app.ts";
 
@@ -55,8 +55,12 @@ const model = process.env.CLAUDE_MODEL ?? "claude-sonnet-5-5";
 // Which codebases Ask may open. Hosted (signed-in, allowlisted users), local folders are off
 // unless REPO_ALLOWED_ROOTS names some; GitHub repos are allowed, private ones via the token.
 let repoPolicy;
+// Proxies in front of the app (1 behind Container Apps ingress); 0 (unset) trusts none.
+// Only used to tell anonymous visitors apart; hosted users are told apart by login anyway.
+let trustProxyHops: number;
 try {
   repoPolicy = repoPolicyFromEnv(isLoopback ? "local" : "hosted");
+  trustProxyHops = parsePositiveInt(process.env.TRUST_PROXY_HOPS, 0, "TRUST_PROXY_HOPS");
 } catch (e) {
   console.error((e as Error).message);
   process.exit(1);
@@ -78,6 +82,7 @@ const app = createWebApp({
   maxBudgetUsd: maxBudgetUsd!,
   openTools: (repoId) => mcpToolProvider(repoId ? `${mcp.url}/${repoId}` : mcp.url, mcpToken),
   repos,
+  trustProxyHops: trustProxyHops!,
   mcp: { url: mcp.url, token: mcpToken },
   allowedHosts: [`localhost:${port!}`, `127.0.0.1:${port!}`, ...publicHosts],
   allowedUsers: allowedUsers.length ? allowedUsers : undefined,

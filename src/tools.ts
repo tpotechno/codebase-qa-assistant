@@ -59,6 +59,15 @@ export function isInside(root: string, target: string): boolean {
  * reached through a symlink or junction still works.
  */
 export async function safeResolveReal(root: string, relPath: string): Promise<string> {
+  return (await resolveChecked(root, relPath)).real;
+}
+
+/**
+ * Both forms of a checked path: `lexical` (the path as asked for, inside the root) and
+ * `real` (symlinks resolved, also inside the root). readFile reads `real` and labels the
+ * result from `lexical`, both from this one check.
+ */
+async function resolveChecked(root: string, relPath: string): Promise<{ lexical: string; real: string }> {
   const lexical = safeResolve(root, relPath);
   // The caller reads the returned real path, not the lexical one, so a symlink swapped in
   // after this check can't redirect the read. A path that appears between the two steps is
@@ -81,11 +90,20 @@ export async function safeResolveReal(root: string, relPath: string): Promise<st
     }
     real = lexical;
   }
-  const realRoot = await fs.realpath(root).catch(() => root);
+  // The root's own real path. If it can't be resolved (the folder was deleted, or access to
+  // it was removed), nothing can be confirmed to be inside it, so refuse explicitly rather
+  // than compare against the unresolved root.
+  let realRoot: string;
+  try {
+    realRoot = await fs.realpath(root);
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code ?? "unknown error";
+    throw new Error(`The repository root could not be checked (${code}); open the codebase again.`);
+  }
   if (!isInside(realRoot, real)) {
     throw new Error(`Path "${relPath}" is outside the repository root.`);
   }
-  return real;
+  return { lexical, real };
 }
 
 const toPosix = (p: string) => p.split(path.sep).join("/");
@@ -149,17 +167,17 @@ export async function searchCode(input: SearchInput, root = repoRoot()): Promise
 
 export async function readFile(input: ReadInput, root = repoRoot()): Promise<string> {
   if (!input.path) return "Error: path is required.";
-  let full: string;
+  let checked: { lexical: string; real: string };
   try {
     // Real-path check: refuses symlinks that lead out of the repo, not just "../" paths.
-    full = await safeResolveReal(root, input.path);
+    checked = await resolveChecked(root, input.path);
   } catch (e) {
     return `Error: ${(e as Error).message}`;
   }
 
   let text: string;
   try {
-    text = await fs.readFile(full, "utf8");
+    text = await fs.readFile(checked.real, "utf8");
   } catch {
     return `Error: could not read "${input.path}".`;
   }
@@ -178,8 +196,10 @@ export async function readFile(input: ReadInput, root = repoRoot()): Promise<str
     end < lines.length
       ? `\n\n[showing lines ${start}-${end} of ${lines.length}; request another range with start/end]`
       : "";
-  // Report the path as the model asked for it (relative to the root it knows about).
-  return `${toPosix(path.relative(root, safeResolve(root, input.path)))} (lines ${start}-${end} of ${lines.length})\n${body}${more}`;
+  // Label the result with the path as the model asked for it, relative to the root it knows
+  // about, from the same check that chose what to read. A path through an in-repo link
+  // (e.g. docs -> documentation) keeps the name the model used, so its follow-up calls match.
+  return `${toPosix(path.relative(root, checked.lexical))} (lines ${start}-${end} of ${lines.length})\n${body}${more}`;
 }
 
 // ---------- Tool definitions sent to Claude ----------

@@ -12,6 +12,8 @@
  *   DEMO_HOST     address to bind (default 127.0.0.1; the container uses 0.0.0.0)
  *   DEMO_PORT     port (default 3335)
  *   PUBLIC_HOSTS  comma-separated public host names to answer to, e.g. the Container App's FQDN
+ *   TRUST_PROXY_HOPS  proxies in front of the app (1 behind Container Apps ingress), so each
+ *                 visitor gets their own limit on opening codebases; unset, visitors share one
  */
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -19,7 +21,7 @@ import { startHttpServer } from "../src/mcp-server.ts";
 import { GitHubClient } from "../src/github.ts";
 import { mcpToolProvider } from "../src/tool-provider.ts";
 import { createWebApp, parsePort } from "../src/web-app.ts";
-import { RepoRegistry, repoPolicyFromEnv } from "../src/repos.ts";
+import { RepoRegistry, parsePositiveInt, repoPolicyFromEnv } from "../src/repos.ts";
 import { scriptedAnthropic } from "./demo-model.ts";
 import { fakeGitHub } from "../test/fixtures/fake-github.ts";
 
@@ -31,6 +33,8 @@ const publicHosts = (process.env.PUBLIC_HOSTS ?? "")
   .split(",")
   .map((h) => h.trim().toLowerCase())
   .filter(Boolean);
+// 0 (unset) means "trust no proxy"; see WebAppDeps.trustProxyHops.
+const trustProxyHops = parsePositiveInt(process.env.TRUST_PROXY_HOPS, 0, "TRUST_PROXY_HOPS");
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 const REVIEW = {
@@ -103,6 +107,7 @@ createWebApp({
   maxBudgetUsd: 1,
   openTools: (repoId) => mcpToolProvider(repoId ? `${mcp.url}/${repoId}` : mcp.url),
   repos,
+  trustProxyHops,
   mcp: { url: mcp.url },
   allowedHosts,
   demo: true,

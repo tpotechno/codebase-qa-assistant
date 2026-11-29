@@ -123,9 +123,11 @@ Uses the same `.env` as the command line. Two modes:
 | `REPO_ALLOWED_ROOTS` | — | Folders that local paths must be inside (comma-separated). Unset locally: any folder. Hosted: local folders are off unless set |
 | `REPO_ALLOW_GITHUB` | `true` | Set `false` to stop opening GitHub repositories |
 | `REPO_MAX_MB` / `REPO_CACHE_MAX_MB` | 500 / 2000 locally, 200 / 1000 hosted, 50 / 500 demo | Largest repository to open, and the clone cache's disk cap |
-| `REPO_CACHE_DIR` | system temp folder | Where GitHub clones are kept |
+| `REPO_MAX_FILES` | 200000 locally, 100000 hosted, 50000 demo | Most files and folders a checkout may have |
+| `REPO_CACHE_DIR` | per-user cache folder (`%LOCALAPPDATA%\codebase-qa\repos`, or `~/.cache/codebase-qa/repos`) | Where GitHub clones are kept. Must belong to this user and not be a link; made private (0700) |
+| `TRUST_PROXY_HOPS` | — (trust no proxy) | Proxies in front of the app (1 on Container Apps), so anonymous visitors each get their own limit on opening codebases (two at a time) |
 
-**Opening other codebases safely.** You choose the codebase; the model can't. The server turns what you typed into an id and serves that root to the agent, and the tools never accept a root. GitHub repositories are untrusted, so they're cloned shallow over https only, with symlinks checked out as plain files, no hooks, no submodules, and no user or system git config. git also gets a stripped environment with no API keys, and the token is passed as a header, never in a URL. Size is checked before download, watched while git runs (git is stopped if the clone grows past the cap), and checked again after. `read_file` also checks real paths, so a symlink can't lead outside the repository.
+**Opening other codebases safely.** You choose the codebase; the model can't. The server turns what you typed into an id and serves that root to the agent, and the tools never accept a root. GitHub repositories are untrusted, so they're cloned shallow over https only, with symlinks checked out as plain files, no hooks, no submodules, and no user or system git config. git also gets a stripped environment with no API keys, and the token is passed as a header, never in a URL. Size and file count are checked before download (size), watched while git runs (git is stopped if the clone grows past either cap), and checked again after. Clones live in a private folder that must belong to the server's user, so nobody else on the machine can plant a fake one. Each visitor can have at most two opens in progress, and closing the page stops a download nobody else is waiting for. `read_file` also checks real paths, so a symlink can't lead outside the repository.
 
 ## Running on Azure
 

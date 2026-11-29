@@ -41,7 +41,7 @@ if (repoArg) {
     });
     console.error(`Opening ${repoArg}…`);
     const info = await repos.resolve(repoArg);
-    tools = localToolProvider(repos.rootFor(info.id!));
+    tools = localToolProvider(await repos.rootFor(info.id!));
     repoLabel = info.label;
     console.error(`Repo: ${info.label}${info.sha ? ` (${info.sha.slice(0, 7)})` : ""} (local tools)\n`);
   } catch (e) {

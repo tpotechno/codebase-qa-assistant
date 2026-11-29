@@ -8,7 +8,7 @@ Codebase Q&A and PR Review Assistant, Phase 6
 | Repository | github.com/tpotechno/codebase-qa-assistant |
 | Version | 0.7.0 (Phase 6) |
 | Date | November 26, 2026 |
-| Status | In review (PR #11); 120 server tests (2 skipped on Windows) and 25 Angular tests passing; both AI reviews' findings are addressed (section 8) |
+| Status | In review (PR #11); 133 server tests (3 skipped on Windows) and 25 Angular tests passing; all three AI reviews' findings are addressed (section 8) |
 
 PDF version: [repo_selection_design.pdf](repo_selection_design.pdf) · Plan: [repo_selection_plan.md](repo_selection_plan.md) · Earlier phases: [mcp_server_design.md](mcp_server_design.md), [web_ui_design.md](web_ui_design.md), [azure_design.md](azure_design.md)
 
@@ -101,7 +101,9 @@ A cloned repository is code written by someone else. The clone is set up so that
 | An allowlisted environment (PATH, temp folders, proxies) | git never sees the Anthropic key, the GitHub token variable or anything else. |
 | Token as `http.https://github.com/.extraheader`, set through `GIT_CONFIG_*` variables | The token is never in a URL, an argument or a log, and it goes only to github.com. |
 | `.git` deleted after reading `HEAD` | Saves most of the disk. The tools skip `.git` anyway. |
-| A disk watchdog measures the folder every second while git runs, and stops git once it passes twice the cap | GitHub's size figure can be wrong or stale, so an oversized repo is stopped before it fills a small replica's disk. |
+| A disk watchdog measures the folder while git runs (every second, backing off to twice the last measurement's time), and stops git once it passes twice the size cap or the file limit | GitHub's size figure can be wrong or stale, so an oversized repo is stopped before it fills a small replica's disk. The walk stops counting at the file limit, so a repo of many tiny files can't make measuring itself expensive. |
+| A file limit (`REPO_MAX_FILES`), checked while git runs and after | Bytes alone don't bound the work: many tiny files are cheap on disk but slow to measure and search. |
+| The cache folder is per user by default, created private (0700), and refused if it is a link or belongs to another user; clones are adopted only if they are real folders this user owns | Cache hits are keyed by folder name, so whoever can write in the folder could plant a fake clone. |
 | Checkout size checked again, and the clone deleted if it's over the cap | GitHub's size figure is for compressed history, not the checkout. |
 | Clone into `.tmp-<uuid>`, then rename | A half-finished clone is never served. |
 
@@ -114,6 +116,7 @@ A cloned repository is code written by someone else. The clone is set up so that
 | Local folders | any, or only under `REPO_ALLOWED_ROOTS` | off unless `REPO_ALLOWED_ROOTS` is set | off |
 | GitHub | on | on, private repos via `GITHUB_TOKEN` | public only, no token |
 | Max repository (`REPO_MAX_MB`) | 500 MB | 200 MB | 50 MB |
+| Max files and folders (`REPO_MAX_FILES`) | 200,000 | 100,000 | 50,000 |
 | Cache cap (`REPO_CACHE_MAX_MB`) | 2000 MB | 1000 MB | 500 MB |
 | Downloads at once | 2 | 1 | 1 |
 | Wait for a download slot (queue length) | 120 s (4) | 60 s (4) | 30 s (3) |
@@ -129,6 +132,8 @@ These sizes fit the Container Apps replicas. Microsoft Learn's storage-mounts pa
 - On startup, clones already in the folder are adopted (measured and reusable), then evicted down to the cap. This covers a restart, or the CLI running next to the web app. Temp folders older than an hour are removed.
 - A clone whose folder has disappeared (another process, an OS temp cleaner) is noticed: a cache hit checks the folder is still there and clones it again if not, and an id whose folder is gone counts as expired, so the person is asked to open it again.
 - Only names this code creates are ever touched.
+- The folder defaults to a per-user cache folder (`%LOCALAPPDATA%\codebase-qa\repos` on Windows, `$XDG_CACHE_HOME` or `~/.cache/codebase-qa/repos` elsewhere), not the shared temp folder. Whatever folder is used must be a real folder owned by this user; it is made private (0700). The image sets `REPO_CACHE_DIR=/tmp/codebase-qa-repos`, which is fine there: the container has one user, who creates the folder at runtime.
+- A download is shared by everyone who asked for that commit. When all of them give up (close the page), git is stopped and its slot or queue place is freed.
 
 ### The demo
 
@@ -150,7 +155,7 @@ These are the invariants this phase touches, checked one by one:
 ### New risks, and what limits them
 
 - **Prompt injection from a cloned repository.** A README can contain instructions aimed at the model. As with PR content, the Ask tools are read-only and confined to the root, and there's no write or network tool, so the worst case is a misleading answer.
-- **Abuse of the public demo.** Anyone can make it download repositories. It accepts only public repositories up to 50 MB, one download at a time, with at most three more waiting up to 30 seconds. Downloads have a 60-second timeout, the disk watchdog, and a 500 MB cache. Ask's run limit and the request guards still apply. A per-visitor limit isn't there yet (see section 8).
+- **Abuse of the public demo.** Anyone can make it download repositories. It accepts only public repositories up to 50 MB, one download at a time, with at most three more waiting up to 30 seconds. Downloads have a 60-second timeout, the disk watchdog, and a 500 MB cache. Ask's run limit and the request guards still apply. Each visitor may have two opens in progress, and an abandoned open stops its download. Visitors are told apart by login on the private app, and by address on the demo once `TRUST_PROXY_HOPS` is set (until then, anonymous visitors share that limit).
 - **GitHub's rate limit.** The demo makes two unauthenticated API calls per new repository (GitHub allows 60 an hour per IP). Lookups are reused for five minutes, and concurrent requests share one, so a popular repository costs two calls per five minutes, not two per visitor. When the limit is hit, the person sees a clear 429.
 - **Local folders.** When local folders are open with no `REPO_ALLOWED_ROOTS`, which is the default on loopback, the person can point the assistant at any folder they can read, including private files outside code. That's the same trust as `REPO_PATH`. The loopback bind and the Host and Origin checks keep other websites out. Set `REPO_ALLOWED_ROOTS` to narrow it.
 
@@ -187,7 +192,7 @@ These are the invariants this phase touches, checked one by one:
 
 - **The reviewer.** Let it open the PR's repository at its head commit through the same registry, so surrounding-code lookups match the PR.
 - **More than one replica.** A shared cache (Azure Files) and a shared registry would allow scaling out.
-- **A per-visitor limit on `/api/repo`** for the public demo (see section 8).
+- **Set `TRUST_PROXY_HOPS=1` on the demo** (a Bicep change), so its per-visitor limit tells anonymous visitors apart. Check Container Apps' `X-Forwarded-For` behavior on Microsoft Learn first.
 - **Show the cache.** Show cached repositories in the UI for quick switching.
 
 ## 8. Review findings and what changed
@@ -205,7 +210,7 @@ The project's own reviewer looked at PR #11: minor issues, 5 suggestions, 3 nits
 | The two commits (API and clone) can differ | **Comment added** in `checkout` explaining why that's still correct. |
 | Status codes came from matching message text | **Fixed.** `GitHubClient` throws `GitHubError` with `status`. The registry maps 401 to a plain "GitHub rejected this server's GITHUB_TOKEN" message. |
 
-**Deferred: a per-visitor limit on `/api/repo`.** On Azure, the visitor's address arrives in `X-Forwarded-For`, which the app can only trust once the platform's proxy hops are configured. Express's `trust proxy` would need checking on Microsoft Learn. Until then, the global bounds hold the cost down: one download at a time, a short queue, the lookup cache, the watchdog and the cache cap. It's listed under follow-ups.
+**A per-visitor limit on `/api/repo`** was deferred here and added after the third review (below).
 
 ### Second review
 
@@ -218,3 +223,16 @@ The reviewer's second pass found three suggestions and two nits, all in the clon
 | Eviction could remove a clone that a running question is reading | **Fixed.** `RepoRegistry.hold(id)` keeps a clone from being evicted. `/api/ask` holds its codebase for the whole run and releases it however the run ends. The hold is per process: the CLI and the web app sharing a cache folder can't see each other's holds, but either one then gets a clear "open it again" instead of read errors. |
 | `rename` onto an existing folder records the temp copy's size | **Comment added.** It's the same commit checked out the same way, so the size is the same. |
 | `safeResolveReal` fell back to the lexical path on any `realpath` error | **Fixed.** Only "doesn't exist" errors (`ENOENT`, `ENOTDIR`) fall through. Any other error, such as a symlink loop or missing permission, refuses the path. A dangling symlink is refused too. |
+
+### Third review
+
+Three suggestions and three nits:
+
+| Finding | Outcome |
+|---|---|
+| The default cache folder was a predictable path in the shared temp folder, and any `*__<12 hex>` folder in it was adopted, so another local user could plant a fake clone | **Fixed.** The default is now a per-user cache folder. The folder is created 0700, then checked with `lstat`: it is refused if it is a link, not a folder, or owned by another uid, and a looser mode is tightened. Adopted entries are checked with `lstat` and must be real folders this user owns. A link that takes a clone's name is replaced, never served (the rename fallback now uses `lstat` too). Tested: a linked cache folder, a foreign owner (simulated uid), loosened permissions (Linux), and a planted link. |
+| The watchdog walked the whole tree every second; many tiny files make that expensive | **Fixed.** The walk streams each folder (`opendir`) and stops at the file limit (`REPO_MAX_FILES`), which is also enforced on the checkout. The next measurement waits at least twice as long as the last one took. Tested with a git that creates thousands of tiny files. |
+| The root's `realpath` silently fell back to the unresolved root | **Fixed.** It fails closed: "The repository root could not be checked (…); open the codebase again." |
+| `existsSync` blocked the event loop on every `lookup()` | **Fixed.** `lookup`, `hold` and `rootFor` are async (`fs.stat`), and re-check the id after the stat. `hold` now returns the root and info with `release`, so `/api/ask` checks and holds in one step. |
+| A shared download ignored the caller's abort, and `/api/repo` had no per-user limit | **Fixed.** `/api/repo` passes a signal that fires when the client disconnects. Each request follows the shared download; when the last one leaves, git is stopped and its slot or queue place is freed. Each visitor (by login, or by address with `TRUST_PROXY_HOPS`) may have two opens in progress, so a cancel-and-retry isn't refused. Tested: a lone cancel stops git and frees the slot, one cancel doesn't stop a download someone else needs, a cancelled wait leaves the queue, the visitor limit, forwarded addresses trusted only when configured, and a disconnect freeing the visitor's place. |
+| `readFile` recomputed `safeResolve` just for its label | **Fixed.** One check returns both the lexical and the real path; the label uses the lexical one. A test pins that a path through an in-repo link keeps the name that was asked for. |

@@ -45,7 +45,8 @@ These are security properties the project is built around. Do not weaken them, a
   `read_file` also checks the real path (`safeResolveReal`), so symlinks can't escape.
 - The repo root is chosen by the person (`/api/repo` or `--repo`), never by the model; tools never take a root.
 - GitHub repos are cloned defensively (`execFile`, no shell, https only, no symlinks or hooks, no
-  user/system git config, stripped env, token only as a header); see `src/repos.ts`.
+  user/system git config, stripped env, token only as a header) into a private cache folder
+  that must be owned by this user and not be a link; see `src/repos.ts`.
 - Every tool except `post_review` stays read-only and keeps `readOnlyHint`.
 - `post_review` only ever posts a single **COMMENT** review (never approve or request changes),
   is off by default, and needs both `GITHUB_TOKEN` and `GITHUB_ALLOW_POST=true`.

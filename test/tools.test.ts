@@ -97,3 +97,27 @@ test("read_file refuses a directory link that leads outside the repo", async (t)
   await fs.symlink(outside, path.join(repo, "linked"), "junction");
   assert.match(await readFile({ path: "linked/secret.txt" }, repo), /outside the repository root/);
 });
+
+test("read_file labels a path through an in-repo link with the path asked for", async (t) => {
+  // docs -> documentation, both inside the repo: allowed, and the label keeps the name the
+  // model used (not the real path), so its follow-up calls line up with what it saw.
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), "cqa-label-"));
+  t.after(() => fs.rm(repo, { recursive: true, force: true }));
+  await fs.mkdir(path.join(repo, "documentation"));
+  await fs.writeFile(path.join(repo, "documentation", "guide.md"), "# Guide\nline two\n");
+  await fs.symlink(path.join(repo, "documentation"), path.join(repo, "docs"), "junction");
+  const out = await readFile({ path: "docs/guide.md" }, repo);
+  assert.match(out, /^docs\/guide\.md \(lines 1-3 of 3\)\n1  # Guide\n2  line two/);
+  assert.equal(await safeResolveReal(repo, "docs/guide.md"), path.join(await fs.realpath(repo), "documentation", "guide.md"));
+});
+
+test("read_file refuses to read when the repository root itself can't be resolved", async (t) => {
+  const base = await fs.mkdtemp(path.join(os.tmpdir(), "cqa-gone-"));
+  t.after(() => fs.rm(base, { recursive: true, force: true }));
+  const gone = path.join(base, "deleted-repo");
+  assert.match(
+    await readFile({ path: "README.md" }, gone),
+    /^Error: The repository root could not be checked \(ENOENT\); open the codebase again\./,
+  );
+  await assert.rejects(safeResolveReal(gone, "README.md"), /repository root could not be checked/);
+});

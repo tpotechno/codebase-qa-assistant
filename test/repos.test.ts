@@ -7,6 +7,7 @@ import { GitHubClient } from "../src/github.ts";
 import {
   RepoError,
   RepoRegistry,
+  defaultCacheDir,
   parseLocation,
   repoPolicyFromEnv,
   execGit,
@@ -67,6 +68,7 @@ function policy(cacheDir: string, over: Partial<RepoPolicy> = {}): RepoPolicy {
     allowGitHub: true,
     allowPrivate: true,
     maxRepoMb: 10,
+    maxRepoFiles: 1_000,
     cacheMaxMb: 100,
     maxConcurrentClones: 2,
     cloneWaitMs: 2_000,
@@ -113,10 +115,10 @@ test("resolve opens a local folder and confines rootFor to it", async (t) => {
   const info = await repos.resolve(base);
   assert.equal(info.kind, "local");
   assert.ok(info.id);
-  assert.equal(repos.rootFor(info.id!), await fs.realpath(base));
+  assert.equal(await repos.rootFor(info.id!), await fs.realpath(base));
   // Loading the same folder again reuses its id.
   assert.equal((await repos.resolve(base)).id, info.id);
-  assert.equal(repos.rootFor("00000000-0000-4000-8000-000000000000"), undefined);
+  assert.equal(await repos.rootFor("00000000-0000-4000-8000-000000000000"), undefined);
 });
 
 test("resolve refuses missing folders, files, folders outside the allowlist, and folders when off", async (t) => {
@@ -143,9 +145,9 @@ test("ids expire after their TTL", async (t) => {
   const repos = new RepoRegistry({ defaultRoot: base, policy: policy(base), github: gh(), idTtlMs: 100, now: () => now });
   const { id } = await repos.resolve(base);
   now += 50;
-  assert.ok(repos.rootFor(id!)); // use refreshes it
+  assert.ok(await repos.rootFor(id!)); // use refreshes it
   now += 120;
-  assert.equal(repos.rootFor(id!), undefined);
+  assert.equal(await repos.rootFor(id!), undefined);
 });
 
 // ---------- GitHub ----------
@@ -160,7 +162,7 @@ test("resolve clones a GitHub repo defensively, without .git, and reuses the clo
   assert.equal(info.name, "acme/widgets");
   assert.equal(info.label, "acme/widgets@main");
   assert.equal(info.sha, HEAD_SHA);
-  const root = repos.rootFor(info.id!)!;
+  const root = (await repos.rootFor(info.id!))!;
   assert.equal(path.dirname(root), cache);
   assert.match(await fs.readFile(path.join(root, "README.md"), "utf8"), /Widgets/);
   await assert.rejects(fs.stat(path.join(root, ".git")));
@@ -264,8 +266,8 @@ test("the least recently used clone is evicted past the cache cap, and its id st
   now += 10;
   const dev = await repos.resolve("acme/widgets@dev");
   assert.equal(dev.sha, DEV_SHA);
-  assert.equal(repos.rootFor(main.id!), undefined);
-  assert.ok(repos.rootFor(dev.id!));
+  assert.equal(await repos.rootFor(main.id!), undefined);
+  assert.ok(await repos.rootFor(dev.id!));
 });
 
 test("clones from an earlier run are adopted and reused", async (t) => {
@@ -322,7 +324,7 @@ test("the commit actually cloned is reported, even if the branch moved after the
   const repos = new RepoRegistry({ defaultRoot: cache, policy: policy(cache), github: gh(), git });
   const info = await repos.resolve("acme/widgets");
   assert.equal(info.sha, DEV_SHA);
-  assert.match(repos.rootFor(info.id!)!, new RegExp(`__${DEV_SHA.slice(0, 12)}$`));
+  assert.match((await repos.rootFor(info.id!))!, new RegExp(`__${DEV_SHA.slice(0, 12)}$`));
 });
 
 test("the token is not given to git where private repos are off", async (t) => {
@@ -465,13 +467,13 @@ test("a cached clone whose folder was removed is cloned again, and its id stops 
   const git = fakeGit();
   const repos = new RepoRegistry({ defaultRoot: cache, policy: policy(cache), github: gh(), git: git.run });
   const first = await repos.resolve("acme/widgets");
-  const root = repos.rootFor(first.id!)!;
+  const root = (await repos.rootFor(first.id!))!;
   // Another process (or a temp cleaner) deletes the clone behind this registry's back.
   await fs.rm(root, { recursive: true, force: true });
-  assert.equal(repos.rootFor(first.id!), undefined, "the id is treated as expired");
+  assert.equal(await repos.rootFor(first.id!), undefined, "the id is treated as expired");
   const again = await repos.resolve("acme/widgets");
   assert.equal(git.clones(), 2, "cloned again instead of handing out a missing folder");
-  assert.ok((await fs.stat(repos.rootFor(again.id!)!)).isDirectory());
+  assert.ok((await fs.stat((await repos.rootFor(again.id!))!)).isDirectory());
 });
 
 test("adopted clones over the cap are evicted at startup", async (t) => {
@@ -495,15 +497,200 @@ test("a held codebase is not evicted until it's released", async (t) => {
   let now = 1_000;
   const repos = new RepoRegistry({ defaultRoot: cache, policy: policy(cache, { cacheMaxMb: 1 }), github: gh(), git: git.run, now: () => now });
   const main = await repos.resolve("acme/widgets");
-  const release = repos.hold(main.id!)!;
+  const { release } = (await repos.hold(main.id!))!;
   now += 10;
   // dev is newer and would normally push main (least recently used) out of the 1 MB cache.
   await repos.resolve("acme/widgets@dev");
-  assert.ok(repos.rootFor(main.id!), "still there while held");
+  assert.ok(await repos.rootFor(main.id!), "still there while held");
   release();
   release(); // extra calls do nothing
   now += 10;
   await repos.resolve("acme/widgets@next");
-  assert.equal(repos.rootFor(main.id!), undefined, "evicted once released");
-  assert.equal(repos.hold("00000000-0000-4000-8000-000000000000"), undefined);
+  assert.equal(await repos.rootFor(main.id!), undefined, "evicted once released");
+  assert.equal(await repos.hold("00000000-0000-4000-8000-000000000000"), undefined);
+});
+
+// ---------- third review: cache folder ownership, file limit, cancelling ----------
+
+test("the default cache folder is per user, not the shared temp folder", () => {
+  assert.equal(
+    defaultCacheDir({ LOCALAPPDATA: "C:\\Users\\ann\\AppData\\Local" }, "win32", "C:\\Users\\ann"),
+    "C:\\Users\\ann\\AppData\\Local\\codebase-qa\\repos",
+  );
+  assert.equal(defaultCacheDir({}, "win32", "C:\\Users\\ann"), "C:\\Users\\ann\\AppData\\Local\\codebase-qa\\repos");
+  assert.equal(defaultCacheDir({ XDG_CACHE_HOME: "/var/cache/ann" }, "linux", "/home/ann"), "/var/cache/ann/codebase-qa/repos");
+  assert.equal(defaultCacheDir({}, "linux", "/home/ann"), "/home/ann/.cache/codebase-qa/repos");
+  // A relative XDG_CACHE_HOME is invalid (XDG spec) and ignored.
+  assert.equal(defaultCacheDir({ XDG_CACHE_HOME: "cache" }, "darwin", "/Users/ann"), "/Users/ann/.cache/codebase-qa/repos");
+  // REPO_CACHE_DIR still wins.
+  assert.equal(repoPolicyFromEnv("local", { REPO_CACHE_DIR: path.resolve("/srv/cache") }).cacheDir, path.resolve("/srv/cache"));
+  assert.notEqual(path.dirname(repoPolicyFromEnv("local", {}).cacheDir), os.tmpdir());
+});
+
+test("a cache folder that is a link, or belongs to another user, is refused", async (t) => {
+  const base = await tempDir(t, "cqa-owner-");
+  const elsewhere = path.join(base, "elsewhere");
+  await fs.mkdir(elsewhere);
+  // "junction" works without special rights on Windows and is a plain symlink elsewhere.
+  const linked = path.join(base, "linked-cache");
+  await fs.symlink(elsewhere, linked, "junction");
+  const git = fakeGit();
+  const viaLink = new RepoRegistry({ defaultRoot: base, policy: policy(linked), github: gh(), git: git.run });
+  await assert.rejects(viaLink.resolve("acme/widgets"), /clone cache folder .* can't be used: it is a link/);
+
+  // Owned by someone else (simulated: this registry expects a different uid).
+  const real = path.join(base, "cache");
+  await fs.mkdir(real);
+  const otherUid = (process.getuid?.() ?? 0) + 1;
+  const foreign = new RepoRegistry({ defaultRoot: base, policy: policy(real), github: gh(), git: git.run, uid: otherUid });
+  await assert.rejects(foreign.resolve("acme/widgets"), /can't be used: it belongs to another user/);
+  assert.equal(git.clones(), 0, "nothing was downloaded into either folder");
+});
+
+test("a cache folder others can write to is made private", { skip: process.platform === "win32" && "no POSIX modes on Windows" }, async (t) => {
+  const base = await tempDir(t, "cqa-mode-");
+  const cache = path.join(base, "cache");
+  await fs.mkdir(cache);
+  await fs.chmod(cache, 0o777);
+  await new RepoRegistry({ defaultRoot: base, policy: policy(cache), github: gh(), git: fakeGit().run }).resolve("acme/widgets");
+  assert.equal((await fs.stat(cache)).mode & 0o777, 0o700);
+  // A new folder is created private too.
+  const fresh = path.join(base, "fresh");
+  await new RepoRegistry({ defaultRoot: base, policy: policy(fresh), github: gh(), git: fakeGit().run }).resolve("acme/widgets");
+  assert.equal((await fs.stat(fresh)).mode & 0o077, 0);
+});
+
+test("a link named like a clone is never adopted or served; the real clone replaces it", async (t) => {
+  const base = await tempDir(t, "cqa-planted-");
+  const cache = path.join(base, "cache");
+  const planted = path.join(base, "planted");
+  await fs.mkdir(cache);
+  await fs.mkdir(planted);
+  await fs.writeFile(path.join(planted, "README.md"), "fake content");
+  await fs.symlink(planted, path.join(cache, `acme__widgets__${HEAD_SHA.slice(0, 12)}`), "junction");
+
+  const git = fakeGit();
+  const repos = new RepoRegistry({ defaultRoot: base, policy: policy(cache), github: gh(), git: git.run });
+  const info = await repos.resolve("acme/widgets");
+  assert.equal(git.clones(), 1, "cloned instead of reusing the link");
+  const root = (await repos.rootFor(info.id!))!;
+  assert.equal((await fs.lstat(root)).isSymbolicLink(), false);
+  assert.match(await fs.readFile(path.join(root, "README.md"), "utf8"), /Widgets/);
+  // Only the link was removed, not what it pointed to.
+  assert.equal(await fs.readFile(path.join(planted, "README.md"), "utf8"), "fake content");
+});
+
+test("repos with too many files are refused: after the checkout, and by the watchdog while git runs", async (t) => {
+  const cache = await tempDir(t, "cqa-files-");
+  // The fake checkout has 2 files (README.md, big.bin) once .git is dropped.
+  const small = new RepoRegistry({ defaultRoot: cache, policy: policy(cache, { maxRepoFiles: 1 }), github: gh(), git: fakeGit().run });
+  await assert.rejects(small.resolve("acme/widgets"), (e: RepoError) => e.status === 413 && /more than 1 files and folders/.test(e.message));
+
+  let aborted = false;
+  // A git that keeps creating tiny files until stopped: little disk, many entries.
+  const swarm: GitRunner = async (args, o) => {
+    const target = args[args.length - 1];
+    await fs.mkdir(target, { recursive: true });
+    for (let i = 0; !o.signal?.aborted && i < 2_000; i++) {
+      await fs.writeFile(path.join(target, `f${i}`), "x");
+      if (i % 20 === 0) await new Promise((r) => setTimeout(r, 2));
+    }
+    aborted = Boolean(o.signal?.aborted);
+    throw Object.assign(new Error("aborted"), { name: "AbortError" });
+  };
+  const repos = new RepoRegistry({ defaultRoot: cache, policy: policy(cache, { maxRepoFiles: 100 }), github: gh(), git: swarm, watchIntervalMs: 10 });
+  await assert.rejects(repos.resolve("acme/widgets"), (e: RepoError) => e.status === 413 && /more than 100 files/.test(e.message));
+  assert.ok(aborted, "git was told to stop");
+  assert.deepEqual((await fs.readdir(cache)).filter((n) => n.startsWith(".tmp-")), []);
+});
+
+/**
+ * A git whose clone of `heldBranch` doesn't finish until finish() is called (or it is
+ * stopped); other branches clone at once. `started` resolves when that clone begins, so
+ * tests act on events rather than on timers that a busy machine can outrun.
+ */
+function heldGit(heldBranch: string) {
+  const fast = fakeGit();
+  const state = { stopped: false };
+  let started!: () => void;
+  const startedP = new Promise<void>((r) => (started = r));
+  let finish!: () => void;
+  const finished = new Promise<void>((r) => (finish = r));
+  const run: GitRunner = async (args, o) => {
+    if (args.includes("clone") && args[args.indexOf("--branch") + 1] === heldBranch) {
+      started();
+      await new Promise<void>((resolve, reject) => {
+        finished.then(resolve);
+        o.signal?.addEventListener("abort", () => {
+          state.stopped = true;
+          reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+        });
+      });
+    }
+    return fast.run(args, o);
+  };
+  return { run, state, started: startedP, finish: () => finish(), clones: fast.clones };
+}
+
+test("cancelling the only request for a download stops git and frees the slot", async (t) => {
+  const cache = await tempDir(t, "cqa-cancel-");
+  const git = heldGit("main");
+  // A long wait for a slot: if the abandoned download kept its slot, "dev" would sit out
+  // the full 10 s (and the test would time out), so finishing at all proves it was freed.
+  const repos = new RepoRegistry({ defaultRoot: cache, policy: policy(cache, { maxConcurrentClones: 1, cloneWaitMs: 10_000 }), github: gh(), git: git.run });
+
+  const leave = new AbortController();
+  const opening = repos.resolve("acme/widgets", { signal: leave.signal });
+  await git.started; // main is downloading, holding the only slot
+  leave.abort();
+  await assert.rejects(opening, (e: RepoError) => e.status === 499);
+  assert.ok(git.state.stopped, "git was stopped");
+  // The slot is free: another repo opens instead of waiting behind the abandoned download.
+  assert.equal((await repos.resolve("acme/widgets@dev")).sha, DEV_SHA);
+  assert.deepEqual((await fs.readdir(cache)).filter((n) => n.startsWith(".tmp-")), []);
+});
+
+test("one person cancelling doesn't stop a download someone else is waiting for", async (t) => {
+  const cache = await tempDir(t, "cqa-share-");
+  const git = heldGit("main");
+  const repos = new RepoRegistry({ defaultRoot: cache, policy: policy(cache), github: gh(), git: git.run });
+  const leave = new AbortController();
+  const quitter = repos.resolve("acme/widgets", { signal: leave.signal });
+  const stayer = repos.resolve("acme/widgets"); // shares the same download
+  await git.started;
+  leave.abort();
+  await assert.rejects(quitter, (e: RepoError) => e.status === 499);
+  git.finish(); // the download completes for the one still waiting
+  const info = await stayer;
+  assert.equal(info.sha, HEAD_SHA);
+  assert.equal(git.state.stopped, false, "git was not stopped");
+  assert.equal(git.clones(), 1);
+});
+
+test("a cancelled download waiting for a slot leaves the queue", async (t) => {
+  const cache = await tempDir(t, "cqa-queue-");
+  const git = heldGit("main");
+  const repos = new RepoRegistry({
+    defaultRoot: cache,
+    policy: policy(cache, { maxConcurrentClones: 1, maxQueuedClones: 1, cloneWaitMs: 60 }),
+    github: gh(),
+    git: git.run,
+  });
+  const status = (p: Promise<unknown>) => p.then(() => 0, (e: RepoError) => e.status);
+  const holder = new AbortController();
+  const main = status(repos.resolve("acme/widgets", { signal: holder.signal })); // takes the slot
+  await git.started;
+  const leave = new AbortController();
+  const dev = status(repos.resolve("acme/widgets@dev", { signal: leave.signal })); // fills the queue
+  // Its lookup is two calls to the in-memory fake GitHub, so it reaches the queue within a
+  // few event-loop turns. (Cancelled before then, it stops before queueing: same outcome.)
+  for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+  leave.abort();
+  assert.equal(await dev, 499);
+  // The queue has room again: "next" waits its turn (then times out) instead of being refused at once.
+  const start = Date.now();
+  assert.equal(await status(repos.resolve("acme/widgets@next")), 429);
+  assert.ok(Date.now() - start >= 50, "it queued rather than being refused outright");
+  holder.abort();
+  assert.equal(await main, 499);
 });
