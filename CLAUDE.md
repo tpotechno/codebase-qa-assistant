@@ -10,16 +10,20 @@ Owner: Todd (tpotechno). Develops on Windows 11 in VS Code with PowerShell.
 
 - `src/` — Node/TypeScript backend (ESM, run directly with `tsx`, no build step)
   - `tools.ts`, `docs.ts` — repo tools (`search_code`, `read_file`, `search_docs`)
+  - `repos.ts` — choosing a codebase: local folders, defensive GitHub clones, the clone cache
   - `github.ts` — GitHub REST client and PR tools
   - `mcp-server.ts`, `serve.ts` — the MCP server
-  - `agent.ts`, `index.ts` — Ask agent (Messages API tool loop) and CLI
+  - `agent.ts`, `index.ts`, `ask-cli-lib.ts` — Ask agent (Messages API tool loop) and CLI
   - `review.ts`, `review-cli*.ts` — PR review agent (Claude Agent SDK) and CLI
   - `web-app.ts`, `web-server.ts` — Express API + SSE for the web UI
 - `test/` — backend tests (`node:test`); `test/fixtures/` holds fakes such as `fake-github.ts`
-- `web/` — Angular 21 web UI (its own `package.json`; run Angular commands from `web/`)
-- `scripts/` — `demo-server.ts` (scripted-model demo) and Python helpers that build the design-doc PDFs
+- `web/` — Angular 21 web UI (its own `package.json`; run Angular commands from `web/`);
+  components in `web/src/app/` (`ask/`, `repo-picker/`, `review/`, `trace/`)
+- `scripts/` — `demo-server.ts` (scripted-model demo), `demo-model.ts` (its scripted Ask model
+  and tour) and Python helpers that build the design-doc PDFs
 - `infra/` — Bicep for Azure; `Dockerfile` builds the keyless demo image
-- `docs/` — design docs (`*_design.md`, with generated PDFs) and `azure_deployment.md`
+- `docs/` — design docs (`*_design.md`, with generated PDFs), plans (`repo_selection_plan.md`),
+  `azure_deployment.md`, and `codebase_qa_context.md` (the one-file project briefing)
 
 ## Commands (PowerShell, from the repo root unless noted)
 
@@ -38,6 +42,10 @@ Owner: Todd (tpotechno). Develops on Windows 11 in VS Code with PowerShell.
 These are security properties the project is built around. Do not weaken them, and flag any change that touches them.
 
 - Every file path from a user or model goes through `safeResolve()`; nothing reads outside the repo root.
+  `read_file` also checks the real path (`safeResolveReal`), so symlinks can't escape.
+- The repo root is chosen by the person (`/api/repo` or `--repo`), never by the model; tools never take a root.
+- GitHub repos are cloned defensively (`execFile`, no shell, https only, no symlinks or hooks, no
+  user/system git config, stripped env, token only as a header); see `src/repos.ts`.
 - Every tool except `post_review` stays read-only and keeps `readOnlyHint`.
 - `post_review` only ever posts a single **COMMENT** review (never approve or request changes),
   is off by default, and needs both `GITHUB_TOKEN` and `GITHUB_ALLOW_POST=true`.
@@ -45,6 +53,9 @@ These are security properties the project is built around. Do not weaken them, a
   publicly without `ALLOWED_GITHUB_USERS`. CI tests these; keep them passing.
 - The demo image contains no API keys. Secrets live in `.env` locally (git-ignored) and in Key Vault on Azure.
 - Never commit secrets, and never print key values in logs or output.
+
+The full list, including the web API guards and the review agent's isolation, is in
+`docs/codebase_qa_context.md` section 7.
 
 ## How to work in this repo
 

@@ -7,8 +7,8 @@ A single briefing on this project: what it is, how it's built, where everything 
 | Owner | Todd Oppel (GitHub `tpotechno`) |
 | Repository | github.com/tpotechno/codebase-qa-assistant (public to view; all rights reserved) |
 | Version | 0.7.0 |
-| Status | Phases 1–6 complete; live on Azure |
-| Last updated | November 26, 2026 |
+| Status | Phases 1–5 live on Azure; Phase 6 in review (`feature/any-codebase`) |
+| Last updated | November 29, 2026 |
 
 Related documents:
 
@@ -58,9 +58,9 @@ The default model is `claude-sonnet-5-5`, overridable with `CLAUDE_MODEL`. Don't
 | 4 | Angular web UI: streaming answers, a live tool-call trace, PR reviews posted by draft id; the scripted demo mode | #2 |
 | 5 | Azure Container Apps: a public demo and a private real app, Bicep, OIDC deploys, Key Vault, GitHub sign-in | #3–#8 |
 | Docs | The Phase 1 design doc written after the fact; `CLAUDE.md` and `.claude/rules/` | #9 |
-| 6 | Ask about any codebase: a folder path or a GitHub repo, shallow-cloned into a size-capped cache; `/mcp/<id>`; real-path checks in `read_file`; `--repo` on the CLI; the demo's tour for other repos | #11 |
+| 6 | Ask about any codebase: a folder path or a GitHub repo, shallow-cloned into a size-capped cache; `/mcp/<id>`; real-path checks in `read_file`; `--repo` on the CLI; the demo's tour for other repos | #11 (in review) |
 
-Each phase was reviewed by the project's own PR reviewer, and its findings were fixed before merging.
+Phases 1–5 were reviewed by the project's own PR reviewer, and its findings were fixed before merging. Phase 6 is next.
 
 ## 4. Architecture
 
@@ -89,7 +89,8 @@ Key design points:
 | `src/tools.ts` | `search_code`, `read_file` (path guards `safeResolve` and `safeResolveReal`), tool dispatch, `repoRoot()` |
 | `src/repos.ts` | `parseLocation`, `repoPolicyFromEnv`, `RepoRegistry`: local folders, defensive GitHub clones, the clone cache |
 | `src/docs.ts` | Markdown chunking and BM25 ranking for `search_docs` |
-| `src/agent.ts`, `src/index.ts` | The Ask agent loop (streaming, abort, tool callbacks) and its CLI |
+| `src/agent.ts`, `src/index.ts` | The Ask agent loop (streaming, abort, tool callbacks, `repoLabel`) and its CLI |
+| `src/ask-cli-lib.ts` | `parseAskArgs`: the question and an optional `--repo <location>` |
 | `src/tool-provider.ts` | `localToolProvider`, `mcpToolProvider`, `toolProviderFromEnv` |
 | `src/mcp-server.ts`, `src/serve.ts` | `createMcpServer`, `startHttpServer`; the standalone server CLI |
 | `src/github.ts` | GitHub REST client: PR fetch and cache, diff paging and line mapping, `postReview`, `StaleHeadError` |
@@ -97,11 +98,13 @@ Key design points:
 | `src/web-app.ts`, `src/web-server.ts` | Express API: SSE routes, guards, sign-in gate, `DraftStore`; the server entry point |
 | `test/` | `node:test` suites; `test/fixtures/fake-github.ts` is an in-memory GitHub |
 | `web/` | The Angular app: `ask/`, `repo-picker/`, `review/`, `trace/`, `api.ts`, `sse.ts`, `markdown.pipe.ts`, `models.ts` |
-| `scripts/demo-server.ts` | The scripted-model demo (real repo tools, fake GitHub, sample PR `acme/widgets#7`) |
+| `scripts/demo-server.ts` | The scripted-model demo (real repo tools, fake GitHub, sample PR `acme/widgets#7`). It also opens public GitHub repos through the real, unauthenticated GitHub API |
+| `scripts/demo-model.ts` | The demo's scripted Ask model: the built-in answer, and the tour for any other repo |
 | `scripts/md_to_pdf.py` | Builds the design-doc PDFs from Markdown, with drawn diagrams (needs `reportlab`) |
 | `infra/` | `registry.bicep`, `main.bicep` (demo), `private.bicep` (private app) |
 | `Dockerfile`, `.dockerignore` | One keyless image for both apps |
 | `.github/workflows/` | `ci.yml` (tests, build, Bicep, image checks); `deploy.yml` (Azure) |
+| `docs/` | Design docs per phase (`*_design.md` and PDFs, including `repo_selection_design.md`), the Phase 6 plan (`repo_selection_plan.md`), `azure_deployment.md`, and this briefing |
 | `.mcp.json` | Gives Claude Code the `angular-cli` MCP server for Angular docs and best practices |
 
 ## 6. Tools
@@ -213,7 +216,7 @@ All of them are defined in `infra/*.bicep`.
 | Key Vault secrets | `anthropic-api-key`, `github-token`, `github-oauth-secret` |
 | GitHub OAuth app | "Codebase Q&A (private)", used for the private app's sign-in |
 
-**Opening repos on Azure.** The image includes `git`. Both apps open public GitHub repos; the private app also opens private ones its `GITHUB_TOKEN` can read. Clones live on the replica's ephemeral storage, which is 1 GiB for the demo (0.25 vCPU) and 2 GiB for the private app (0.5 vCPU). The default cache caps leave room, and a restart empties the cache.
+**Opening repos on Azure** (once Phase 6 is deployed). The image includes `git`. Both apps open public GitHub repos; the private app also opens private ones its `GITHUB_TOKEN` can read. Clones live on the replica's ephemeral storage, which is 1 GiB for the demo (0.25 vCPU) and 2 GiB for the private app (0.5 vCPU). The default cache caps leave room, and a restart empties the cache.
 
 **Cost:** about $5 a month, mostly the registry. Both apps scale to zero, so the first visit after an idle period waits a few seconds.
 
