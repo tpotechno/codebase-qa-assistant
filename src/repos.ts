@@ -531,7 +531,8 @@ export class RepoRegistry {
         if (i !== -1) this.waiting.splice(i, 1);
         reject(busy());
       }, this.policy.cloneWaitMs);
-      timer.unref();
+      // Not unref'd: a download waiting for a slot is real pending work, and the timer must
+      // fire (with a 429) even if nothing else is keeping the process alive.
       this.waiting.push(take);
     });
   }
