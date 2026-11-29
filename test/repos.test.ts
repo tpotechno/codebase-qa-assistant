@@ -69,6 +69,8 @@ function policy(cacheDir: string, over: Partial<RepoPolicy> = {}): RepoPolicy {
     maxRepoMb: 10,
     cacheMaxMb: 100,
     maxConcurrentClones: 2,
+    cloneWaitMs: 2_000,
+    maxQueuedClones: 2,
     cloneTimeoutMs: 5_000,
     cacheDir,
     ...over,
@@ -215,19 +217,42 @@ test("a checkout over the size cap is deleted and refused", async (t) => {
   assert.deepEqual(left, []);
 });
 
-test("concurrent loads of one repo share a download; another repo is refused while it runs", async (t) => {
+test("concurrent loads of one repo share a download; another repo waits for the slot", async (t) => {
   const cache = await tempDir(t, "cqa-cache-");
   const git = fakeGit({ delayMs: 30 });
   const repos = new RepoRegistry({ defaultRoot: cache, policy: policy(cache, { maxConcurrentClones: 1 }), github: gh(), git: git.run });
-  const [a, b, c] = await Promise.allSettled([
+  const [a, b, c] = await Promise.all([
     repos.resolve("acme/widgets"),
     repos.resolve("acme/widgets"),
-    repos.resolve("acme/widgets@dev"),
+    repos.resolve("acme/widgets@dev"), // a different commit: queued behind the first download
   ]);
-  assert.equal(a.status, "fulfilled");
-  assert.equal(b.status, "fulfilled");
-  assert.equal(c.status === "rejected" && (c.reason as RepoError).status, 429);
-  assert.equal(git.clones(), 1);
+  assert.equal(a.id, b.id);
+  assert.equal(c.sha, DEV_SHA);
+  assert.equal(git.clones(), 2);
+});
+
+test("downloads are refused once the queue is full, or after waiting too long", async (t) => {
+  const cache = await tempDir(t, "cqa-cache-");
+  // A git that never finishes on its own, so the one slot stays busy.
+  const stuck: GitRunner = (args, o) =>
+    new Promise((_, reject) => o.signal?.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" }))));
+  const repos = new RepoRegistry({
+    defaultRoot: cache,
+    policy: policy(cache, { maxConcurrentClones: 1, maxQueuedClones: 1, cloneWaitMs: 50 }),
+    github: gh(),
+    git: stuck,
+  });
+  const status = (p: Promise<unknown>) => p.then(() => 0, (e: RepoError) => e.status);
+  const tick = () => new Promise((r) => setTimeout(r, 15));
+
+  void repos.resolve("acme/widgets").catch(() => {}); // main: takes the only slot and keeps it
+  await tick();
+  const waited = status(repos.resolve("acme/widgets@dev")); // dev: waits (the queue is now full)
+  await tick();
+  const start = Date.now();
+  assert.equal(await status(repos.resolve("acme/widgets@next")), 429); // next: refused at once
+  assert.ok(Date.now() - start < 40, "a full queue refuses without waiting");
+  assert.equal(await waited, 429); // dev gives up after cloneWaitMs
 });
 
 test("the least recently used clone is evicted past the cache cap, and its id stops working", async (t) => {
@@ -348,4 +373,87 @@ test("execGit returns stdout, and reports the last line of stderr on failure", a
 
 test("execGit stops a process that runs too long", async () => {
   await assert.rejects(run("setTimeout(() => {}, 10_000)", 200), /the download took too long/);
+});
+
+// ---------- review follow-ups: lookups, watchdog, errors ----------
+
+test("repeat opens within the lookup TTL make no GitHub calls; failures aren't cached", async (t) => {
+  const cache = await tempDir(t, "cqa-cache-");
+  const fake = fakeGitHub();
+  let now = 1_000;
+  const repos = new RepoRegistry({
+    defaultRoot: cache,
+    policy: policy(cache),
+    github: new GitHubClient({ fetch: fake.fetch }),
+    git: fakeGit().run,
+    lookupTtlMs: 100,
+    now: () => now,
+  });
+  await repos.resolve("acme/widgets");
+  const afterFirst = fake.requests.length;
+  assert.equal(afterFirst, 2); // repo facts + branch commit
+  await repos.resolve("acme/widgets");
+  await repos.resolve("https://github.com/acme/widgets");
+  assert.equal(fake.requests.length, afterFirst, "served from the lookup cache");
+  now += 150;
+  await repos.resolve("acme/widgets");
+  assert.equal(fake.requests.length, afterFirst + 2, "looked up again after the TTL");
+
+  // A failed lookup is retried next time rather than remembered.
+  await assert.rejects(repos.resolve("acme/widgets@nope"));
+  const afterFail = fake.requests.length;
+  await assert.rejects(repos.resolve("acme/widgets@nope"));
+  assert.ok(fake.requests.length > afterFail);
+});
+
+test("the policy is re-checked on a cached lookup", async (t) => {
+  const cache = await tempDir(t, "cqa-cache-");
+  const github = gh({ privateRepo: true });
+  const open = new RepoRegistry({ defaultRoot: cache, policy: policy(cache), github, git: fakeGit().run });
+  assert.ok((await open.resolve("acme/widgets")).id);
+  // Same GitHub client, stricter registry: the private repo is still refused.
+  const strict = new RepoRegistry({ defaultRoot: cache, policy: policy(cache, { allowPrivate: false }), github, git: fakeGit().run });
+  await assert.rejects(strict.resolve("acme/widgets"), (e: RepoError) => e.status === 403);
+});
+
+test("the disk watchdog stops a clone that grows past the cap, and removes it", async (t) => {
+  const cache = await tempDir(t, "cqa-cache-");
+  let aborted = false;
+  // A git that keeps writing until it is stopped, like a repo far bigger than GitHub reported.
+  const runaway: GitRunner = async (args, o) => {
+    const target = args[args.length - 1];
+    await fs.mkdir(target, { recursive: true });
+    for (let i = 0; !o.signal?.aborted && i < 200; i++) {
+      await fs.writeFile(path.join(target, `chunk${i}.bin`), Buffer.alloc(256 * 1024));
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    aborted = Boolean(o.signal?.aborted);
+    throw Object.assign(new Error("aborted"), { name: "AbortError" });
+  };
+  const repos = new RepoRegistry({
+    defaultRoot: cache,
+    policy: policy(cache, { maxRepoMb: 1 }), // stops at 2 MB (checkout plus history)
+    github: gh(),
+    git: runaway,
+    watchIntervalMs: 10,
+  });
+  await assert.rejects(repos.resolve("acme/widgets"), (e: RepoError) => e.status === 413 && /download was stopped/.test(e.message));
+  assert.ok(aborted, "git was told to stop");
+  assert.deepEqual((await fs.readdir(cache)).filter((n) => n.startsWith(".tmp-")), []);
+});
+
+test("a rejected GITHUB_TOKEN is reported as such", async (t) => {
+  const cache = await tempDir(t, "cqa-cache-");
+  const repos = new RepoRegistry({ defaultRoot: cache, policy: policy(cache), github: failingGitHub(401), git: fakeGit().run });
+  await assert.rejects(repos.resolve("acme/widgets"), (e: RepoError) => e.status === 502 && /GITHUB_TOKEN.*invalid or has expired/.test(e.message));
+});
+
+test("execGit tells too much output apart from a timeout, and passes a deliberate stop through", async () => {
+  const tiny = execGit(process.execPath, 1024);
+  await assert.rejects(tiny(["-e", "process.stdout.write('x'.repeat(5000))"], { env: process.env, timeoutMs: 10_000 }), /more output than expected/);
+
+  const stop = new AbortController();
+  const running = node(["-e", "setTimeout(() => {}, 10_000)"], { env: process.env, timeoutMs: 10_000, signal: stop.signal });
+  stop.abort();
+  await assert.rejects(running, (e: Error) => e.name === "AbortError");
 });

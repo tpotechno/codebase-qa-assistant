@@ -8,7 +8,7 @@ Codebase Q&A and PR Review Assistant, Phase 6
 | Repository | github.com/tpotechno/codebase-qa-assistant |
 | Version | 0.7.0 (Phase 6) |
 | Date | November 26, 2026 |
-| Status | In review; 106 server tests (1 skipped on Windows) and 25 Angular tests passing |
+| Status | In review (PR #11); 115 server tests (1 skipped on Windows) and 25 Angular tests passing; the first AI review's findings are addressed (section 8) |
 
 PDF version: [repo_selection_design.pdf](repo_selection_design.pdf) · Plan: [repo_selection_plan.md](repo_selection_plan.md) · Earlier phases: [mcp_server_design.md](mcp_server_design.md), [web_ui_design.md](web_ui_design.md), [azure_design.md](azure_design.md)
 
@@ -101,6 +101,7 @@ A cloned repository is code written by someone else. The clone is set up so that
 | An allowlisted environment (PATH, temp folders, proxies) | git never sees the Anthropic key, the GitHub token variable or anything else. |
 | Token as `http.https://github.com/.extraheader`, set through `GIT_CONFIG_*` variables | The token is never in a URL, an argument or a log, and it goes only to github.com. |
 | `.git` deleted after reading `HEAD` | Saves most of the disk. The tools skip `.git` anyway. |
+| A disk watchdog measures the folder every second while git runs, and stops git once it passes twice the cap | GitHub's size figure can be wrong or stale, so an oversized repo is stopped before it fills a small replica's disk. |
 | Checkout size checked again, and the clone deleted if it's over the cap | GitHub's size figure is for compressed history, not the checkout. |
 | Clone into `.tmp-<uuid>`, then rename | A half-finished clone is never served. |
 
@@ -115,6 +116,7 @@ A cloned repository is code written by someone else. The clone is set up so that
 | Max repository (`REPO_MAX_MB`) | 500 MB | 200 MB | 50 MB |
 | Cache cap (`REPO_CACHE_MAX_MB`) | 2000 MB | 1000 MB | 500 MB |
 | Downloads at once | 2 | 1 | 1 |
+| Wait for a download slot (queue length) | 120 s (4) | 60 s (4) | 30 s (3) |
 | Clone timeout | 120 s | 120 s | 60 s |
 
 These sizes fit the Container Apps replicas. Microsoft Learn's storage-mounts page gives a replica 1 GiB of ephemeral storage at 0.25 vCPU (the demo) and 2 GiB at 0.5 vCPU (the private app). The worst case is a full cache plus one download that still has its history: about 600 MB on the demo and 1.4 GB on the private app. No Bicep change is needed, and the variables can override the defaults later.
@@ -147,8 +149,8 @@ These are the invariants this phase touches, checked one by one:
 ### New risks, and what limits them
 
 - **Prompt injection from a cloned repository.** A README can contain instructions aimed at the model. As with PR content, the Ask tools are read-only and confined to the root, and there's no write or network tool, so the worst case is a misleading answer.
-- **Abuse of the public demo.** Anyone can make it download repositories. It accepts only public repositories up to 50 MB, one download at a time, with a 60-second timeout and a 500 MB cache. Ask's run limit and the request guards still apply.
-- **GitHub's rate limit.** The demo makes two unauthenticated API calls per new repository (GitHub allows 60 an hour per IP). Repeat visits to a cached commit still make those two calls. When the limit is hit, the person sees a clear 429.
+- **Abuse of the public demo.** Anyone can make it download repositories. It accepts only public repositories up to 50 MB, one download at a time, with at most three more waiting up to 30 seconds. Downloads have a 60-second timeout, the disk watchdog, and a 500 MB cache. Ask's run limit and the request guards still apply. A per-visitor limit isn't there yet (see section 8).
+- **GitHub's rate limit.** The demo makes two unauthenticated API calls per new repository (GitHub allows 60 an hour per IP). Lookups are reused for five minutes, and concurrent requests share one, so a popular repository costs two calls per five minutes, not two per visitor. When the limit is hit, the person sees a clear 429.
 - **Local folders.** When local folders are open with no `REPO_ALLOWED_ROOTS`, which is the default on loopback, the person can point the assistant at any folder they can read, including private files outside code. That's the same trust as `REPO_PATH`. The loopback bind and the Host and Origin checks keep other websites out. Set `REPO_ALLOWED_ROOTS` to narrow it.
 
 ## 6. Testing
@@ -184,5 +186,22 @@ These are the invariants this phase touches, checked one by one:
 
 - **The reviewer.** Let it open the PR's repository at its head commit through the same registry, so surrounding-code lookups match the PR.
 - **More than one replica.** A shared cache (Azure Files) and a shared registry would allow scaling out.
-- **Fewer GitHub calls.** Cache the metadata lookups briefly, to stretch the demo's rate limit.
+- **A per-visitor limit on `/api/repo`** for the public demo (see section 8).
 - **Show the cache.** Show cached repositories in the UI for quick switching.
+
+## 8. Review findings and what changed
+
+The project's own reviewer looked at PR #11: minor issues, 5 suggestions, 3 nits, nothing blocking. Each finding was checked against the code:
+
+| Finding | Outcome |
+|---|---|
+| `isInside` used `startsWith("..")`, so names such as `..cache` were refused | **Fixed.** This bug predates Phase 6: `safeResolve` had it too. Both now use one exact, segment-wise check: the relative path is `..` or starts with `..` plus a separator. Tested with `..cache/` and `...notes`. |
+| `killed` is also set when output passes `maxBuffer`, so that was reported as a timeout | **Fixed.** `execGit` checks `ERR_CHILD_PROCESS_STDIO_MAXBUFFER` first ("more output than expected"), then a deliberate stop (`AbortError`), then the timeout. |
+| The size cap was enforced only after the full checkout was on disk | **Fixed** with the disk watchdog (section 4). Git is stopped at twice the cap while it's still downloading. |
+| A second download was refused at once, and repeat opens spent GitHub API calls | **Fixed:** a short queue for download slots (wait limit and length per mode, then 429), and a five-minute lookup cache. Policy checks still run on cached lookups. |
+| No test that `/mcp/<id>` answers 401 (not 404) without the token | **Added.** Known and unknown ids both get 401 without the right token. Only with it does an unknown id become 404. |
+| Possible race between the real-path check and the read | **No change.** `read_file` reads the real path it checked, so a symlink swapped in afterwards can't redirect it, and clones have no symlinks. A comment now explains this. |
+| The two commits (API and clone) can differ | **Comment added** in `checkout` explaining why that's still correct. |
+| Status codes came from matching message text | **Fixed.** `GitHubClient` throws `GitHubError` with `status`. The registry maps 401 to a plain "GitHub rejected this server's GITHUB_TOKEN" message. |
+
+**Deferred: a per-visitor limit on `/api/repo`.** On Azure, the visitor's address arrives in `X-Forwarded-For`, which the app can only trust once the platform's proxy hops are configured. Express's `trust proxy` would need checking on Microsoft Learn. Until then, the global bounds hold the cost down: one download at a time, a short queue, the lookup cache, the watchdog and the cache cap. It's listed under follow-ups.

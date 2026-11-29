@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import type { GitHubClient } from "./github.ts";
+import { GitHubError, type GitHubClient, type RepoSummary } from "./github.ts";
 import { isInside } from "./tools.ts";
 
 /**
@@ -35,6 +35,13 @@ export interface RepoPolicy {
   /** Total disk the clone cache may use, in MB; least recently used clones go first. */
   cacheMaxMb: number;
   maxConcurrentClones: number;
+  /**
+   * How long a download may wait for a free slot before it is refused (429), and how many
+   * may wait at once. A short queue rides out one slow clone; the cap keeps a burst of
+   * requests on the public demo from piling up.
+   */
+  cloneWaitMs: number;
+  maxQueuedClones: number;
   cloneTimeoutMs: number;
   cacheDir: string;
 }
@@ -42,10 +49,10 @@ export interface RepoPolicy {
 const MB = 1024 * 1024;
 
 /** Defaults per mode; see docs/repo_selection_design.md for the reasoning. */
-const DEFAULTS: Record<RepoMode, { maxRepoMb: number; cacheMaxMb: number; clones: number; timeoutMs: number }> = {
-  local: { maxRepoMb: 500, cacheMaxMb: 2_000, clones: 2, timeoutMs: 120_000 },
-  hosted: { maxRepoMb: 200, cacheMaxMb: 1_000, clones: 1, timeoutMs: 120_000 },
-  demo: { maxRepoMb: 50, cacheMaxMb: 500, clones: 1, timeoutMs: 60_000 },
+const DEFAULTS: Record<RepoMode, { maxRepoMb: number; cacheMaxMb: number; clones: number; waitMs: number; queued: number; timeoutMs: number }> = {
+  local: { maxRepoMb: 500, cacheMaxMb: 2_000, clones: 2, waitMs: 120_000, queued: 4, timeoutMs: 120_000 },
+  hosted: { maxRepoMb: 200, cacheMaxMb: 1_000, clones: 1, waitMs: 60_000, queued: 4, timeoutMs: 120_000 },
+  demo: { maxRepoMb: 50, cacheMaxMb: 500, clones: 1, waitMs: 30_000, queued: 3, timeoutMs: 60_000 },
 };
 
 /** A whole number above zero from the environment; unset or blank means the fallback. */
@@ -84,6 +91,8 @@ export function repoPolicyFromEnv(mode: RepoMode, env: NodeJS.ProcessEnv = proce
     maxRepoMb: parsePositiveInt(env.REPO_MAX_MB, d.maxRepoMb, "REPO_MAX_MB"),
     cacheMaxMb: parsePositiveInt(env.REPO_CACHE_MAX_MB, d.cacheMaxMb, "REPO_CACHE_MAX_MB"),
     maxConcurrentClones: d.clones,
+    cloneWaitMs: d.waitMs,
+    maxQueuedClones: d.queued,
     cloneTimeoutMs: d.timeoutMs,
     cacheDir: path.resolve(env.REPO_CACHE_DIR?.trim() || path.join(os.tmpdir(), "codebase-qa-repos")),
   };
@@ -156,25 +165,38 @@ export interface RepoInfo {
   url?: string;
 }
 
-/** Runs git with an argument list (never through a shell) and returns stdout. */
-export type GitRunner = (args: string[], opts: { cwd?: string; env: NodeJS.ProcessEnv; timeoutMs: number }) => Promise<string>;
+/**
+ * Runs git with an argument list (never through a shell) and returns stdout. `signal` stops
+ * it early (the clone's disk watchdog uses this); the promise then rejects with an AbortError.
+ */
+export type GitRunner = (
+  args: string[],
+  opts: { cwd?: string; env: NodeJS.ProcessEnv; timeoutMs: number; signal?: AbortSignal },
+) => Promise<string>;
 
 /**
  * A GitRunner backed by a real executable. `command` is "git" in normal use; tests point it
- * at another program to check the error and timeout handling without git or a network.
+ * at another program (and a small `maxBufferBytes`) to check the error handling without git
+ * or a network.
  */
-export const execGit = (command = "git"): GitRunner => (args, opts) =>
+export const execGit = (command = "git", maxBufferBytes = 4 * MB): GitRunner => (args, opts) =>
   new Promise((resolve, reject) => {
     execFile(
       command,
       args,
-      { cwd: opts.cwd, env: opts.env, timeout: opts.timeoutMs, windowsHide: true, maxBuffer: 4 * MB },
+      { cwd: opts.cwd, env: opts.env, timeout: opts.timeoutMs, signal: opts.signal, windowsHide: true, maxBuffer: maxBufferBytes },
       (err, stdout, stderr) => {
         if (!err) return resolve(stdout);
+        const e = err as NodeJS.ErrnoException & { killed?: boolean };
+        // Stopped on purpose (the signal fired): pass the AbortError through for the caller.
+        if (e.name === "AbortError") return reject(e);
+        // Node also kills the child when its output passes maxBuffer, with `killed` set, so
+        // that case is checked by its code first rather than mistaken for a timeout.
+        if (e.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") return reject(new Error("git produced more output than expected"));
+        if (e.killed) return reject(new Error("the download took too long"));
         // Last line of git's stderr is the useful part ("fatal: Remote branch x not found").
         const last = String(stderr).trim().split(/\r?\n/).pop();
-        const timedOut = (err as NodeJS.ErrnoException & { killed?: boolean }).killed;
-        reject(new Error(timedOut ? "the download took too long" : last || err.message));
+        reject(new Error(last || err.message));
       },
     );
   });
@@ -229,10 +251,26 @@ export interface RepoRegistryOptions {
   git?: GitRunner;
   /** How long an unused id stays valid. Default 6 hours. */
   idTtlMs?: number;
+  /**
+   * How long a GitHub lookup (repo facts plus the branch's commit) is reused. Default 5
+   * minutes. Opening the same repo again then costs no API calls, which matters on the
+   * public demo, where every visitor shares one unauthenticated rate limit (60 an hour).
+   */
+  lookupTtlMs?: number;
+  /** How often the disk watchdog measures a running clone. Default 1 second. */
+  watchIntervalMs?: number;
   now?: () => number;
 }
 
 const MAX_IDS = 200;
+const MAX_LOOKUPS = 100;
+
+/** What GitHub said about a repo and branch, kept briefly by RepoRegistry. */
+interface Lookup {
+  meta: RepoSummary;
+  branch: string;
+  sha: string;
+}
 
 export class RepoRegistry {
   private readonly policy: RepoPolicy;
@@ -243,7 +281,12 @@ export class RepoRegistry {
   private readonly idByRoot = new Map<string, string>();
   private readonly clones = new Map<string, Clone>();
   private readonly inFlight = new Map<string, Promise<{ dir: string; sha: string }>>();
+  private readonly lookups = new Map<string, { at: number; lookup: Promise<Lookup> }>();
+  private readonly lookupTtlMs: number;
+  private readonly watchIntervalMs: number;
   private activeClones = 0;
+  /** Downloads waiting for a slot, oldest first; each is resolved when one frees up. */
+  private readonly waiting: Array<() => void> = [];
   private cacheReady?: Promise<void>;
 
   constructor(private readonly opts: RepoRegistryOptions) {
@@ -251,6 +294,8 @@ export class RepoRegistry {
     this.git = opts.git ?? defaultGit;
     this.now = opts.now ?? Date.now;
     this.idTtlMs = opts.idTtlMs ?? 6 * 60 * 60_000;
+    this.lookupTtlMs = opts.lookupTtlMs ?? 5 * 60_000;
+    this.watchIntervalMs = opts.watchIntervalMs ?? 1_000;
   }
 
   /** What the UI may offer: folders, GitHub repos, or neither. */
@@ -310,12 +355,11 @@ export class RepoRegistry {
 
   private async resolveGitHub(loc: { owner: string; repo: string; ref?: string }): Promise<{ root: string; info: Omit<RepoInfo, "id"> }> {
     if (!this.policy.allowGitHub) throw new RepoError(403, "This server doesn't open GitHub repositories.");
-    const name = `${loc.owner}/${loc.repo}`;
 
-    // 1. Metadata first, so private and oversized repos are refused before any download.
-    const meta = await this.opts.github.getRepo(loc.owner, loc.repo).catch((e) => {
-      throw githubError(e, name);
-    });
+    // 1 and 2: what GitHub says about the repo and branch (cached briefly, see lookupGitHub).
+    // The policy checks run on every request, cached or not, so a cached answer can't
+    // bypass them.
+    const { meta, branch, sha } = await this.lookupGitHub(loc);
     if (meta.private && !this.policy.allowPrivate) {
       throw new RepoError(403, "Only public repositories can be opened here.");
     }
@@ -326,14 +370,6 @@ export class RepoRegistry {
       );
     }
 
-    // 2. The exact commit, so a repeat visit reuses the cached clone until the branch moves.
-    const branch = loc.ref ?? meta.defaultBranch;
-    const sha = await this.opts.github.getCommitSha(loc.owner, loc.repo, branch).catch((e) => {
-      const status = /GitHub (404|422)/.test((e as Error).message) ? 404 : undefined;
-      if (status) throw new RepoError(404, `Branch or tag "${branch}" not found in ${meta.fullName}.`);
-      throw githubError(e, name);
-    });
-
     // 3. Clone (or reuse). GitHub's canonical owner/repo casing names the folder.
     const [owner, repo] = meta.fullName.split("/");
     const clone = await this.checkout(owner ?? loc.owner, repo ?? loc.repo, branch, sha);
@@ -341,6 +377,47 @@ export class RepoRegistry {
       root: clone.dir,
       info: { name: meta.fullName, label: `${meta.fullName}@${branch}`, kind: "github", sha: clone.sha, url: meta.url },
     };
+  }
+
+  /**
+   * Ask GitHub for the repo's facts (size, default branch, visibility) and the commit its
+   * branch points at. Both are needed before cloning: the facts so private and oversized
+   * repos are refused before any download, the commit so a repeat visit reuses the cached
+   * clone until the branch moves.
+   *
+   * Answers are reused for lookupTtlMs, and concurrent requests share one in-flight lookup,
+   * so opening a popular repo doesn't spend GitHub's rate limit on every visitor. Failures
+   * aren't cached.
+   */
+  private lookupGitHub(loc: { owner: string; repo: string; ref?: string }): Promise<Lookup> {
+    const key = `${loc.owner}/${loc.repo}@${loc.ref ?? ""}`.toLowerCase();
+    const now = this.now();
+    const hit = this.lookups.get(key);
+    if (hit && now - hit.at < this.lookupTtlMs) return hit.lookup;
+
+    for (const [k, v] of this.lookups) if (now - v.at >= this.lookupTtlMs) this.lookups.delete(k);
+    while (this.lookups.size >= MAX_LOOKUPS) this.lookups.delete(this.lookups.keys().next().value!);
+
+    const name = `${loc.owner}/${loc.repo}`;
+    const lookup = (async (): Promise<Lookup> => {
+      const meta = await this.opts.github.getRepo(loc.owner, loc.repo).catch((e) => {
+        throw githubError(e, name);
+      });
+      const branch = loc.ref ?? meta.defaultBranch;
+      const sha = await this.opts.github.getCommitSha(loc.owner, loc.repo, branch).catch((e) => {
+        // GitHub answers 422 ("No commit found") or 404 for a branch or tag that doesn't exist.
+        if (e instanceof GitHubError && (e.status === 404 || e.status === 422)) {
+          throw new RepoError(404, `Branch or tag "${branch}" not found in ${meta.fullName}.`);
+        }
+        throw githubError(e, name);
+      });
+      return { meta, branch, sha };
+    })();
+    this.lookups.set(key, { at: now, lookup });
+    lookup.catch(() => {
+      if (this.lookups.get(key)?.lookup === lookup) this.lookups.delete(key);
+    });
+    return lookup;
   }
 
   /** Give a root an id, reusing the existing one so repeat loads don't pile up ids. */
@@ -411,20 +488,58 @@ export class RepoRegistry {
       hit.lastUsed = this.now();
       return { dir, sha };
     }
-    // Two people loading the same repo at once share one download.
+    // Two people loading the same repo at once share one download (including its wait for
+    // a slot, since the promise is registered before waiting).
     const pending = this.inFlight.get(dir);
     if (pending) return pending;
-    if (this.activeClones >= this.policy.maxConcurrentClones) {
-      throw new RepoError(429, "Another repository is downloading. Try again in a moment.");
-    }
 
-    this.activeClones++;
-    const work = this.clone(owner, repo, branch).finally(() => {
-      this.activeClones--;
-      this.inFlight.delete(dir);
-    });
+    // Note on the two commits: `dir` (the key for cache hits and for sharing a download) is
+    // named from the commit the API reported. If the branch moves before git runs, clone()
+    // stores the newer commit under its own name instead. That's still correct: the next
+    // lookup (once the cached lookup expires) reports the newer commit and finds that folder.
+    const work = (async () => {
+      await this.acquireCloneSlot();
+      try {
+        return await this.clone(owner, repo, branch);
+      } finally {
+        this.releaseCloneSlot();
+      }
+    })().finally(() => this.inFlight.delete(dir));
     this.inFlight.set(dir, work);
     return work;
+  }
+
+  /**
+   * Wait for one of the maxConcurrentClones download slots. Waits up to cloneWaitMs, behind
+   * at most maxQueuedClones others; beyond that, the person is told to try again (429)
+   * rather than left waiting indefinitely.
+   */
+  private acquireCloneSlot(): Promise<void> {
+    if (this.activeClones < this.policy.maxConcurrentClones) {
+      this.activeClones++;
+      return Promise.resolve();
+    }
+    const busy = () => new RepoError(429, "Other repositories are downloading. Try again in a moment.");
+    if (this.waiting.length >= this.policy.maxQueuedClones) return Promise.reject(busy());
+    return new Promise((resolve, reject) => {
+      const take = () => {
+        clearTimeout(timer);
+        resolve(); // the releasing download hands its slot straight over (activeClones unchanged)
+      };
+      const timer = setTimeout(() => {
+        const i = this.waiting.indexOf(take);
+        if (i !== -1) this.waiting.splice(i, 1);
+        reject(busy());
+      }, this.policy.cloneWaitMs);
+      timer.unref();
+      this.waiting.push(take);
+    });
+  }
+
+  private releaseCloneSlot(): void {
+    const next = this.waiting.shift();
+    if (next) next();
+    else this.activeClones--;
   }
 
   private async clone(owner: string, repo: string, branch: string): Promise<{ dir: string; sha: string }> {
@@ -433,18 +548,46 @@ export class RepoRegistry {
     const tmp = path.join(cacheDir, `.tmp-${randomUUID()}`);
     const env = this.gitEnv();
     const timeoutMs = this.policy.cloneTimeoutMs;
+    // Disk watchdog: GitHub's reported size can be wrong or out of date, and the checkout
+    // is often bigger than the compressed history. So the folder is measured while git runs
+    // and git is stopped as soon as it passes twice the cap (the checkout plus a shallow
+    // history), instead of finding out only once everything is on disk. On a 1 GiB replica
+    // this is what keeps one oversized repo from filling the disk.
+    const watchdog = new AbortController();
+    const diskLimit = 2 * this.policy.maxRepoMb * MB;
+    let tooBig = false;
+    let measuring = false;
+    const watch = setInterval(() => {
+      if (measuring) return; // a slow measurement must not overlap the next one
+      measuring = true;
+      dirSize(tmp)
+        .catch(() => 0) // files come and go while git works; the next tick measures again
+        .then((bytes) => {
+          if (bytes > diskLimit && !watchdog.signal.aborted) {
+            tooBig = true;
+            watchdog.abort();
+          }
+        })
+        .finally(() => (measuring = false));
+    }, this.watchIntervalMs);
+    watch.unref();
     try {
       // The URL is built here from validated names, so it is always https://github.com.
       // "--" ends the options, and the branch was validated not to start with "-".
-      await this.git(
-        [
-          ...safeGitConfig(this.noHooksDir),
-          "clone", "--depth", "1", "--single-branch", "--no-tags", "--template=",
-          "--branch", branch,
-          "--", `https://github.com/${owner}/${repo}.git`, tmp,
-        ],
-        { env, timeoutMs },
-      );
+      try {
+        await this.git(
+          [
+            ...safeGitConfig(this.noHooksDir),
+            "clone", "--depth", "1", "--single-branch", "--no-tags", "--template=",
+            "--branch", branch,
+            "--", `https://github.com/${owner}/${repo}.git`, tmp,
+          ],
+          { env, timeoutMs, signal: watchdog.signal },
+        );
+      } finally {
+        clearInterval(watch);
+      }
+      if (tooBig) throw tooBigError(owner, repo, this.policy.maxRepoMb);
       // The commit actually cloned (the branch may have moved since the API was asked).
       const sha = (await this.git([...safeGitConfig(this.noHooksDir), "rev-parse", "HEAD"], { cwd: tmp, env, timeoutMs })).trim();
       // History isn't needed (the tools skip .git anyway); dropping it saves most of the disk.
@@ -467,6 +610,8 @@ export class RepoRegistry {
     } catch (e) {
       await fs.rm(tmp, { recursive: true, force: true }).catch(() => {});
       if (e instanceof RepoError) throw e;
+      // git stopped by the watchdog: report the size, not the abort.
+      if (tooBig) throw tooBigError(owner, repo, this.policy.maxRepoMb);
       throw new RepoError(502, `Could not download ${owner}/${repo}: ${(e as Error).message}`);
     }
   }
@@ -515,12 +660,18 @@ function cloneDir(cacheDir: string, owner: string, repo: string, sha: string): s
   return path.join(cacheDir, `${owner}__${repo}__${sha.slice(0, 12)}`.toLowerCase());
 }
 
-/** Map a GitHub API failure to something the person can act on. */
+/** A clone that grew past the size cap while downloading. */
+function tooBigError(owner: string, repo: string, maxRepoMb: number): RepoError {
+  return new RepoError(413, `${owner}/${repo} is bigger than this server allows (${maxRepoMb} MB); the download was stopped.`);
+}
+
+/** Map a GitHub API failure to something the person can act on, by its HTTP status. */
 function githubError(e: unknown, name: string): RepoError {
-  const msg = (e as Error).message;
-  if (/GitHub 404/.test(msg)) return new RepoError(404, `Repository not found: ${name}. Private repositories need a GITHUB_TOKEN that can read them.`);
-  if (/GitHub (403|429)/.test(msg)) return new RepoError(429, "GitHub refused the request (probably its rate limit). Try again later.");
-  return new RepoError(502, msg);
+  const status = e instanceof GitHubError ? e.status : undefined;
+  if (status === 404) return new RepoError(404, `Repository not found: ${name}. Private repositories need a GITHUB_TOKEN that can read them.`);
+  if (status === 401) return new RepoError(502, "GitHub rejected this server's GITHUB_TOKEN (it is invalid or has expired).");
+  if (status === 403 || status === 429) return new RepoError(429, "GitHub refused the request (probably its rate limit). Try again later.");
+  return new RepoError(502, (e as Error).message);
 }
 
 async function exists(p: string): Promise<boolean> {

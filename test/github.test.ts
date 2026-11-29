@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { GitHubClient, StaleHeadError, extractHeadSha, formatPrDiff, isGeneratedFile, formatPrSummary, neutralizeMentions, parsePatch, parsePrRef } from "../src/github.ts";
+import { GitHubClient, GitHubError, StaleHeadError, extractHeadSha, formatPrDiff, isGeneratedFile, formatPrSummary, neutralizeMentions, parsePatch, parsePrRef } from "../src/github.ts";
 import { DEV_SHA, HEAD_SHA, PATCH, fakeGitHub } from "./fixtures/fake-github.ts";
 
 const ref = { owner: "acme", repo: "widgets", number: 7 };
@@ -210,4 +210,13 @@ test("getRepo returns size, default branch and visibility; getCommitSha resolves
   assert.equal(gh.requests.at(-1)!.path, "/repos/acme/widgets/commits/feature%2Fx");
   assert.equal(gh.requests[0].auth, "Bearer t");
   await assert.rejects(client.getRepo("acme", "nothing"), /GitHub 404.*check it exists/);
+});
+
+test("API failures are GitHubErrors that carry the HTTP status", async () => {
+  const client = new GitHubClient({ fetch: fakeGitHub().fetch });
+  const e = await client.getRepo("acme", "nothing").catch((x: unknown) => x);
+  assert.ok(e instanceof GitHubError);
+  assert.equal(e.status, 404);
+  const branch = await client.getCommitSha("acme", "widgets", "no-such-branch").catch((x: unknown) => x);
+  assert.ok(branch instanceof GitHubError && branch.status === 422);
 });

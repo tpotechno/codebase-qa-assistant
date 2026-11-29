@@ -83,6 +83,26 @@ test("/mcp/<id> serves a chosen repository's root, with the same auth; unknown i
   await assert.rejects(mcpToolProvider(`${s.url}/00000000-0000-4000-8000-000000000000`, TOKEN));
 });
 
+test("/mcp/<id> checks the token before the id, so ids can't be probed", async (t) => {
+  const known = "6f1d2c3b-4a59-4e8d-9c7b-1a2b3c4d5e6f";
+  const unknown = "00000000-0000-4000-8000-000000000000";
+  const s = await startHttpServer({ root, port: 0, token: TOKEN, rootFor: (x) => (x === known ? root : undefined) });
+  t.after(() => new Promise((r) => s.server.close(r)));
+  const post = (id: string, auth?: string) =>
+    fetch(`${s.url}/${id}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", ...(auth ? { Authorization: auth } : {}) },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+    });
+  // Without the right token, known and unknown ids look the same: 401.
+  for (const id of [known, unknown]) {
+    assert.equal((await post(id)).status, 401, `no token, ${id}`);
+    assert.equal((await post(id, "Bearer wrong-token")).status, 401, `wrong token, ${id}`);
+  }
+  // Only with the token does an unknown id become a 404.
+  assert.equal((await post(unknown, `Bearer ${TOKEN}`)).status, 404);
+});
+
 test("/mcp/<id> answers only POST, like /mcp", async (t) => {
   const s = await startHttpServer({ root, port: 0, rootFor: () => root });
   t.after(() => new Promise((r) => s.server.close(r)));

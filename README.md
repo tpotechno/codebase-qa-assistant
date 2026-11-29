@@ -125,7 +125,7 @@ Uses the same `.env` as the command line. Two modes:
 | `REPO_MAX_MB` / `REPO_CACHE_MAX_MB` | 500 / 2000 locally, 200 / 1000 hosted, 50 / 500 demo | Largest repository to open, and the clone cache's disk cap |
 | `REPO_CACHE_DIR` | system temp folder | Where GitHub clones are kept |
 
-**Opening other codebases safely.** You choose the codebase; the model can't. The server turns what you typed into an id and serves that root to the agent, and the tools never accept a root. GitHub repositories are untrusted, so they're cloned shallow over https only, with symlinks checked out as plain files, no hooks, no submodules, and no user or system git config. git also gets a stripped environment with no API keys, and the token is passed as a header, never in a URL. Size is checked before and after download. `read_file` also checks real paths, so a symlink can't lead outside the repository.
+**Opening other codebases safely.** You choose the codebase; the model can't. The server turns what you typed into an id and serves that root to the agent, and the tools never accept a root. GitHub repositories are untrusted, so they're cloned shallow over https only, with symlinks checked out as plain files, no hooks, no submodules, and no user or system git config. git also gets a stripped environment with no API keys, and the token is passed as a header, never in a URL. Size is checked before download, watched while git runs (git is stopped if the clone grows past the cap), and checked again after. `read_file` also checks real paths, so a symlink can't lead outside the repository.
 
 ## Running on Azure
 

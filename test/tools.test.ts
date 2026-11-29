@@ -4,7 +4,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { readFile, searchCode, safeResolve, safeResolveReal } from "../src/tools.ts";
+import { isInside, readFile, searchCode, safeResolve, safeResolveReal } from "../src/tools.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -29,6 +29,22 @@ test("read_file refuses paths outside the repo root", async () => {
   const out = await readFile({ path: "../../etc/passwd" }, root);
   assert.match(out, /outside the repository root/);
   assert.throws(() => safeResolve(root, "/etc/passwd"));
+});
+
+test("names that merely start with two dots are inside the root", async (t) => {
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), "cqa-dots-"));
+  t.after(() => fs.rm(repo, { recursive: true, force: true }));
+  await fs.mkdir(path.join(repo, "..cache"));
+  await fs.writeFile(path.join(repo, "..cache", "a.txt"), "cached");
+  await fs.writeFile(path.join(repo, "...notes"), "notes");
+  assert.match(await readFile({ path: "..cache/a.txt" }, repo), /^\.\.cache\/a\.txt \(lines 1-1 of 1\)/);
+  assert.match(await readFile({ path: "...notes" }, repo), /^\.\.\.notes \(lines/);
+  // Real escapes are still refused.
+  assert.equal(isInside(repo, path.join(repo, "..cache")), true);
+  assert.equal(isInside(repo, path.dirname(repo)), false);
+  assert.equal(isInside(repo, path.join(repo, "..", "sibling")), false);
+  assert.equal(isInside(repo, repo), true);
+  assert.match(await readFile({ path: "../x" }, repo), /outside the repository root/);
 });
 
 test("read_file refuses a symlink inside the repo that points outside it", async (t) => {

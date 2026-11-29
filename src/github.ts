@@ -152,6 +152,20 @@ export interface GitHubClientOptions {
 const MAX_CACHED_PRS = 50;
 const MAX_FILE_PAGES = 30; // GitHub caps the files endpoint at 3,000 files (30 x 100)
 
+/**
+ * A non-2xx answer from the GitHub API. Callers that react to particular failures (e.g.
+ * repos.ts telling "not found" from "rate limited") check `status`, not the message text.
+ */
+export class GitHubError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+    this.name = "GitHubError";
+  }
+}
+
 /** The PR has commits newer than the one a review was based on. */
 export class StaleHeadError extends Error {
   constructor(
@@ -207,7 +221,7 @@ export class GitHubClient {
         : res.status === 401 ? " (GITHUB_TOKEN is invalid or expired)"
         : res.status === 403 ? " (rate limited or token lacks permission; set GITHUB_TOKEN)"
         : "";
-      throw new Error(`GitHub ${res.status} on ${path}: ${detail}${hint}`.trim());
+      throw new GitHubError(res.status, `GitHub ${res.status} on ${path}: ${detail}${hint}`.trim());
     }
     return (await res.json()) as T;
   }

@@ -31,8 +31,7 @@ export function repoRoot(): string {
  */
 export function safeResolve(root: string, relPath: string): string {
   const resolved = path.resolve(root, relPath);
-  const rel = path.relative(root, resolved);
-  if (rel.startsWith("..") || path.isAbsolute(rel)) {
+  if (!isInside(root, resolved)) {
     throw new Error(`Path "${relPath}" is outside the repository root.`);
   }
   return resolved;
@@ -40,11 +39,16 @@ export function safeResolve(root: string, relPath: string): string {
 
 /**
  * True when `target` is `root` itself or somewhere below it. Both must already be absolute.
- * Shared by the real-path check below and the repo allowlist in repos.ts.
+ * Shared by safeResolve, the real-path check below and the repo allowlist in repos.ts.
+ *
+ * The test is on whole path segments: the relative path escapes only if it *is* ".." or
+ * starts with ".." followed by a separator. A plain startsWith("..") would also refuse
+ * legitimate names inside the root such as "..cache" or "...notes".
  */
 export function isInside(root: string, target: string): boolean {
   const rel = path.relative(root, target);
-  return !rel.startsWith("..") && !path.isAbsolute(rel);
+  if (path.isAbsolute(rel)) return false; // e.g. another drive on Windows
+  return rel !== ".." && !rel.startsWith(`..${path.sep}`);
 }
 
 /**
@@ -57,6 +61,9 @@ export function isInside(root: string, target: string): boolean {
 export async function safeResolveReal(root: string, relPath: string): Promise<string> {
   const lexical = safeResolve(root, relPath);
   // A missing file has no real path; let the caller's read report "could not read".
+  // The caller reads the returned real path, not the lexical one, so a symlink swapped in
+  // after this check can't redirect the read. A path that appears between the two steps is
+  // the remaining (narrow) window; GitHub clones have no symlinks at all (core.symlinks=false).
   const real = await fs.realpath(lexical).catch(() => lexical);
   const realRoot = await fs.realpath(root).catch(() => root);
   if (!isInside(realRoot, real)) {

@@ -17,8 +17,9 @@ export interface FakeGitHub {
   requests: Array<{ method: string; path: string; body?: any; auth?: string }>;
 }
 
-/** Commit the fake's "dev" branch points at (main is HEAD_SHA). */
+/** Commits the fake's "dev" and "next" branches point at (main is HEAD_SHA). */
 export const DEV_SHA = "0f9e8d7c6b5a493827160f9e8d7c6b5a49382716";
+export const NEXT_SHA = "1e2d3c4b5a69788796a5b4c3d2e1f00112233445";
 
 export function fakeGitHub(opts: { fileCount?: number; repoSizeKb?: number; privateRepo?: boolean } = {}): FakeGitHub {
   const requests: FakeGitHub["requests"] = [];
@@ -61,7 +62,7 @@ export function fakeGitHub(opts: { fileCount?: number; repoSizeKb?: number; priv
     }
     const commit = /^\/repos\/acme\/widgets\/commits\/(.+)$/.exec(u.pathname);
     if (method === "GET" && commit) {
-      const sha = { main: HEAD_SHA, dev: DEV_SHA }[decodeURIComponent(commit[1])];
+      const sha = ({ main: HEAD_SHA, dev: DEV_SHA, next: NEXT_SHA } as Record<string, string>)[decodeURIComponent(commit[1])];
       return sha ? json(200, { sha }) : json(422, { message: "No commit found for SHA" });
     }
 
