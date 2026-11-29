@@ -60,11 +60,27 @@ export function isInside(root: string, target: string): boolean {
  */
 export async function safeResolveReal(root: string, relPath: string): Promise<string> {
   const lexical = safeResolve(root, relPath);
-  // A missing file has no real path; let the caller's read report "could not read".
   // The caller reads the returned real path, not the lexical one, so a symlink swapped in
   // after this check can't redirect the read. A path that appears between the two steps is
   // the remaining (narrow) window; GitHub clones have no symlinks at all (core.symlinks=false).
-  const real = await fs.realpath(lexical).catch(() => lexical);
+  let real: string;
+  try {
+    real = await fs.realpath(lexical);
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    // Only "it isn't there" falls through, so the caller's read reports "could not read".
+    // Anything else (a symlink loop, no permission to look) means the real path couldn't
+    // be checked, so the path is refused rather than read unchecked.
+    if (code !== "ENOENT" && code !== "ENOTDIR") {
+      throw new Error(`Path "${relPath}" could not be checked (${code ?? "unknown error"}).`);
+    }
+    // A dangling symlink also reports ENOENT, but the link itself exists. Refuse it: its
+    // target could be created outside the repo between this check and the read.
+    if (await fs.lstat(lexical).then((s) => s.isSymbolicLink(), () => false)) {
+      throw new Error(`Path "${relPath}" is a link to something that doesn't exist.`);
+    }
+    real = lexical;
+  }
   const realRoot = await fs.realpath(root).catch(() => root);
   if (!isInside(realRoot, real)) {
     throw new Error(`Path "${relPath}" is outside the repository root.`);

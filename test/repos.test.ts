@@ -13,7 +13,7 @@ import {
   type GitRunner,
   type RepoPolicy,
 } from "../src/repos.ts";
-import { DEV_SHA, HEAD_SHA, fakeGitHub } from "./fixtures/fake-github.ts";
+import { DEV_SHA, HEAD_SHA, NEXT_SHA, fakeGitHub } from "./fixtures/fake-github.ts";
 
 // ---------- parseLocation ----------
 
@@ -93,7 +93,7 @@ function fakeGit(opts: { fileBytes?: number; delayMs?: number } = {}) {
       await fs.mkdir(path.join(target, ".git"), { recursive: true });
       await fs.writeFile(path.join(target, "README.md"), "# Widgets\n\nMakes widgets.\n");
       await fs.writeFile(path.join(target, "big.bin"), Buffer.alloc(opts.fileBytes ?? 10));
-      shaOf.set(target, branch === "dev" ? DEV_SHA : HEAD_SHA);
+      shaOf.set(target, branch === "dev" ? DEV_SHA : branch === "next" ? NEXT_SHA : HEAD_SHA);
       return "";
     }
     if (args.includes("rev-parse")) return `${shaOf.get(o.cwd!)}\n`;
@@ -456,4 +456,54 @@ test("execGit tells too much output apart from a timeout, and passes a deliberat
   const running = node(["-e", "setTimeout(() => {}, 10_000)"], { env: process.env, timeoutMs: 10_000, signal: stop.signal });
   stop.abort();
   await assert.rejects(running, (e: Error) => e.name === "AbortError");
+});
+
+// ---------- second review: missing folders, startup cap, holds ----------
+
+test("a cached clone whose folder was removed is cloned again, and its id stops working", async (t) => {
+  const cache = await tempDir(t, "cqa-cache-");
+  const git = fakeGit();
+  const repos = new RepoRegistry({ defaultRoot: cache, policy: policy(cache), github: gh(), git: git.run });
+  const first = await repos.resolve("acme/widgets");
+  const root = repos.rootFor(first.id!)!;
+  // Another process (or a temp cleaner) deletes the clone behind this registry's back.
+  await fs.rm(root, { recursive: true, force: true });
+  assert.equal(repos.rootFor(first.id!), undefined, "the id is treated as expired");
+  const again = await repos.resolve("acme/widgets");
+  assert.equal(git.clones(), 2, "cloned again instead of handing out a missing folder");
+  assert.ok((await fs.stat(repos.rootFor(again.id!)!)).isDirectory());
+});
+
+test("adopted clones over the cap are evicted at startup", async (t) => {
+  const cache = await tempDir(t, "cqa-cache-");
+  // Two clones from an earlier run, 700 KB each, then a restart with a 1 MB cap.
+  const git = fakeGit({ fileBytes: 700 * 1024 });
+  const roomy = new RepoRegistry({ defaultRoot: cache, policy: policy(cache, { cacheMaxMb: 10 }), github: gh(), git: git.run });
+  await roomy.resolve("acme/widgets");
+  await roomy.resolve("acme/widgets@dev");
+  const clonesOnDisk = async () => (await fs.readdir(cache)).filter((n) => /__[0-9a-f]{12}$/.test(n)).length;
+  assert.equal(await clonesOnDisk(), 2);
+
+  const tight = new RepoRegistry({ defaultRoot: cache, policy: policy(cache, { cacheMaxMb: 1, allowLocal: true }), github: gh(), git: git.run });
+  await tight.resolve("acme/widgets@dev"); // any GitHub open runs the cache setup
+  assert.equal(await clonesOnDisk(), 1);
+});
+
+test("a held codebase is not evicted until it's released", async (t) => {
+  const cache = await tempDir(t, "cqa-cache-");
+  const git = fakeGit({ fileBytes: 700 * 1024 });
+  let now = 1_000;
+  const repos = new RepoRegistry({ defaultRoot: cache, policy: policy(cache, { cacheMaxMb: 1 }), github: gh(), git: git.run, now: () => now });
+  const main = await repos.resolve("acme/widgets");
+  const release = repos.hold(main.id!)!;
+  now += 10;
+  // dev is newer and would normally push main (least recently used) out of the 1 MB cache.
+  await repos.resolve("acme/widgets@dev");
+  assert.ok(repos.rootFor(main.id!), "still there while held");
+  release();
+  release(); // extra calls do nothing
+  now += 10;
+  await repos.resolve("acme/widgets@next");
+  assert.equal(repos.rootFor(main.id!), undefined, "evicted once released");
+  assert.equal(repos.hold("00000000-0000-4000-8000-000000000000"), undefined);
 });

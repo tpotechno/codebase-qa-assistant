@@ -390,6 +390,9 @@ export function createWebApp(deps: WebAppDeps): Express {
     }
     if (!claimRun(res)) return;
 
+    // Hold the chosen codebase for the whole run, so a download for someone else can't
+    // evict its clone while this question is still reading it.
+    const release = repoId ? deps.repos?.hold(repoId) : undefined;
     const { send, fail, end, abort } = openStream(req, res, runTimeoutMs);
     let tools: ToolProvider | undefined;
     try {
@@ -409,6 +412,7 @@ export function createWebApp(deps: WebAppDeps): Express {
       fail(e);
     } finally {
       await tools?.close().catch(() => {});
+      release?.();
       end();
       activeRuns--; // released last, so the cap counts the MCP connection too
     }

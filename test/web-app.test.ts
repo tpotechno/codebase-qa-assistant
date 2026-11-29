@@ -440,3 +440,41 @@ test("an unexpected failure opening a repo is a plain 500 that doesn't leak deta
   assert.equal(res.status, 500);
   assert.deepEqual(await res.json(), { error: "Could not open that codebase." });
 });
+
+test("/api/ask holds the chosen codebase for the run and releases it afterwards", async (t) => {
+  const other = await fs.mkdtemp(path.join(os.tmpdir(), "cqa-web-hold-"));
+  t.after(() => fs.rm(other, { recursive: true, force: true }));
+  await fs.writeFile(path.join(other, "a.ts"), "export const a = 1;\n");
+  const repos = new RepoRegistry({
+    defaultRoot: root,
+    policy: { ...repoPolicyFromEnv("local", {}), cacheDir: path.join(other, ".cache") },
+    github: new GitHubClient({ fetch: gh.fetch }),
+  });
+  // Count holds and releases around the real implementation.
+  let held = 0;
+  let released = 0;
+  const realHold = repos.hold.bind(repos);
+  repos.hold = (id: string) => {
+    const release = realHold(id);
+    if (!release) return undefined;
+    held++;
+    return () => {
+      released++;
+      release();
+    };
+  };
+  const m = await startHttpServer({ root, port: 0, rootFor: (id) => repos.rootFor(id) });
+  t.after(() => new Promise((r) => m.server.close(r)));
+  const app = await startApp({ repos, openTools: (id?: string) => mcpToolProvider(id ? `${m.url}/${id}` : m.url) });
+  t.after(() => new Promise((r) => app.server.close(r)));
+  const post = (p: string, body: unknown) =>
+    fetch(app.base + p, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+
+  const repo = await (await post("/api/repo", { location: other })).json();
+  // One run that succeeds and one whose model call fails: both must release.
+  anthropicTurns.push({ stop_reason: "end_turn", usage, content: [{ type: "text", text: "ok" }] });
+  await (await post("/api/ask", { question: "q", repoId: repo.id })).text();
+  await (await post("/api/ask", { question: "q", repoId: repo.id })).text(); // no scripted turn left: errors
+  assert.equal(held, 2);
+  assert.equal(released, 2);
+});

@@ -67,6 +67,24 @@ test("read_file refuses a symlink inside the repo that points outside it", async
   await assert.rejects(safeResolveReal(repo, "leak.txt"), /outside the repository root/);
 });
 
+test("read_file refuses symlink loops and dangling links instead of reading unchecked", async (t) => {
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), "cqa-loop-"));
+  t.after(() => fs.rm(repo, { recursive: true, force: true }));
+  try {
+    // a -> b -> a: realpath fails with ELOOP. dangling -> (nothing): realpath fails with ENOENT.
+    await fs.symlink(path.join(repo, "b"), path.join(repo, "a"), "file");
+    await fs.symlink(path.join(repo, "a"), path.join(repo, "b"), "file");
+    await fs.symlink(path.join(repo, "missing-target"), path.join(repo, "dangling"), "file");
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "EPERM") return t.skip("symlinks not permitted here");
+    throw e;
+  }
+  assert.match(await readFile({ path: "a" }, repo), /^Error: Path "a" could not be checked \(ELOOP\)/);
+  assert.match(await readFile({ path: "dangling" }, repo), /^Error: Path "dangling" is a link to something that doesn't exist/);
+  // A plain missing file is still just "could not read".
+  assert.match(await readFile({ path: "nope.txt" }, repo), /^Error: could not read "nope\.txt"/);
+});
+
 test("read_file refuses a directory link that leads outside the repo", async (t) => {
   // "junction" needs no special rights on Windows and is a plain directory symlink elsewhere.
   const base = await fs.mkdtemp(path.join(os.tmpdir(), "cqa-dirlink-"));

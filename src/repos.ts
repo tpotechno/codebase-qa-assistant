@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import { existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFile } from "node:child_process";
@@ -287,6 +288,8 @@ export class RepoRegistry {
   private activeClones = 0;
   /** Downloads waiting for a slot, oldest first; each is resolved when one frees up. */
   private readonly waiting: Array<() => void> = [];
+  /** How many running questions are using each root; held roots are never evicted. */
+  private readonly holds = new Map<string, number>();
   private cacheReady?: Promise<void>;
 
   constructor(private readonly opts: RepoRegistryOptions) {
@@ -316,10 +319,40 @@ export class RepoRegistry {
       this.forget(id);
       return undefined;
     }
+    // The folder may have gone: deleted by another process sharing the cache, an OS temp
+    // cleaner, or a person removing a local folder. Treat the id as expired, so the person
+    // is asked to open the codebase again instead of every tool failing with "could not
+    // read". (A quick stat; this runs once per request, not per file.)
+    if (!existsSync(entry.root)) {
+      this.forget(id);
+      this.clones.delete(entry.root);
+      return undefined;
+    }
     entry.lastUsed = this.now();
     const clone = this.clones.get(entry.root);
     if (clone) clone.lastUsed = entry.lastUsed; // keeps a clone in use from being evicted first
     return { root: entry.root, info: entry.info };
+  }
+
+  /**
+   * Keep a codebase from being evicted while something uses it, e.g. for the length of
+   * one Ask run (an agent loop can outlast newer downloads that would otherwise push its
+   * clone out of the cache). Returns the release function, to call exactly once when done
+   * (extra calls do nothing), or undefined if the id is unknown or expired.
+   */
+  hold(id: string): (() => void) | undefined {
+    const found = this.lookup(id);
+    if (!found) return undefined;
+    const root = found.root;
+    this.holds.set(root, (this.holds.get(root) ?? 0) + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const left = (this.holds.get(root) ?? 1) - 1;
+      if (left > 0) this.holds.set(root, left);
+      else this.holds.delete(root);
+    };
   }
 
   /** Just the root, for the MCP server's /mcp/<id> route. */
@@ -474,6 +507,9 @@ export class RepoRegistry {
         }
       }
       await fs.writeFile(this.emptyGitConfig, "");
+      // The adopted clones may already be over the cap (it was lowered, or another process
+      // filled the folder), so enforce it now rather than at the next download.
+      await this.evict("");
     })();
     // A failed setup (e.g. an unwritable folder) is retried on the next request.
     this.cacheReady.catch(() => (this.cacheReady = undefined));
@@ -485,8 +521,13 @@ export class RepoRegistry {
     const dir = cloneDir(this.policy.cacheDir, owner, repo, sha);
     const hit = this.clones.get(dir);
     if (hit) {
-      hit.lastUsed = this.now();
-      return { dir, sha };
+      // Check the folder is really still there (another process or a temp cleaner may have
+      // removed it); if not, forget it and clone it again below.
+      if (await exists(dir)) {
+        hit.lastUsed = this.now();
+        return { dir, sha };
+      }
+      this.clones.delete(dir);
     }
     // Two people loading the same repo at once share one download (including its wait for
     // a slot, since the promise is registered before waiting).
@@ -602,6 +643,8 @@ export class RepoRegistry {
       const dir = cloneDir(cacheDir, owner, repo, /^[0-9a-f]{40}$/.test(sha) ? sha : "0".repeat(40));
       await fs.rename(tmp, dir).catch(async (e) => {
         // Already there (e.g. the branch moved onto a commit we have): keep the existing one.
+        // `bytes` below was measured on the temp copy we just removed; the existing folder is
+        // the same commit checked out the same way, so its size is the same.
         await fs.rm(tmp, { recursive: true, force: true });
         if (!(await exists(dir))) throw e;
       });
@@ -623,7 +666,8 @@ export class RepoRegistry {
     const oldestFirst = [...this.clones.values()].sort((a, b) => a.lastUsed - b.lastUsed);
     for (const c of oldestFirst) {
       if (total <= this.policy.cacheMaxMb * MB) break;
-      if (c.dir === keep || this.inFlight.has(c.dir)) continue;
+      // Never evict the clone just made, one still downloading, or one a running question holds.
+      if (c.dir === keep || this.inFlight.has(c.dir) || (this.holds.get(c.dir) ?? 0) > 0) continue;
       await fs.rm(c.dir, { recursive: true, force: true }).catch(() => {});
       this.clones.delete(c.dir);
       total -= c.bytes;

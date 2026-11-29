@@ -8,7 +8,7 @@ Codebase Q&A and PR Review Assistant, Phase 6
 | Repository | github.com/tpotechno/codebase-qa-assistant |
 | Version | 0.7.0 (Phase 6) |
 | Date | November 26, 2026 |
-| Status | In review (PR #11); 115 server tests (1 skipped on Windows) and 25 Angular tests passing; the first AI review's findings are addressed (section 8) |
+| Status | In review (PR #11); 120 server tests (2 skipped on Windows) and 25 Angular tests passing; both AI reviews' findings are addressed (section 8) |
 
 PDF version: [repo_selection_design.pdf](repo_selection_design.pdf) · Plan: [repo_selection_plan.md](repo_selection_plan.md) · Earlier phases: [mcp_server_design.md](mcp_server_design.md), [web_ui_design.md](web_ui_design.md), [azure_design.md](azure_design.md)
 
@@ -124,9 +124,10 @@ These sizes fit the Container Apps replicas. Microsoft Learn's storage-mounts pa
 ### The cache
 
 - Each clone's size is measured once, then the least recently used clones are evicted until the total fits.
-- Never evicted: the clone just made, or one still downloading.
+- Never evicted: the clone just made, one still downloading, or one a running question holds (`/api/ask` holds its codebase for the whole run).
 - Using an id refreshes its clone. Evicting a clone retires its id, and the UI then asks the person to open it again.
-- On startup, clones already in the folder are adopted (measured and reusable). This covers a restart, or the CLI running next to the web app. Temp folders older than an hour are removed.
+- On startup, clones already in the folder are adopted (measured and reusable), then evicted down to the cap. This covers a restart, or the CLI running next to the web app. Temp folders older than an hour are removed.
+- A clone whose folder has disappeared (another process, an OS temp cleaner) is noticed: a cache hit checks the folder is still there and clones it again if not, and an id whose folder is gone counts as expired, so the person is asked to open it again.
 - Only names this code creates are ever touched.
 
 ### The demo
@@ -205,3 +206,15 @@ The project's own reviewer looked at PR #11: minor issues, 5 suggestions, 3 nits
 | Status codes came from matching message text | **Fixed.** `GitHubClient` throws `GitHubError` with `status`. The registry maps 401 to a plain "GitHub rejected this server's GITHUB_TOKEN" message. |
 
 **Deferred: a per-visitor limit on `/api/repo`.** On Azure, the visitor's address arrives in `X-Forwarded-For`, which the app can only trust once the platform's proxy hops are configured. Express's `trust proxy` would need checking on Microsoft Learn. Until then, the global bounds hold the cost down: one download at a time, a short queue, the lookup cache, the watchdog and the cache cap. It's listed under follow-ups.
+
+### Second review
+
+The reviewer's second pass found three suggestions and two nits, all in the clone cache and the path check:
+
+| Finding | Outcome |
+|---|---|
+| A cache hit trusted the in-memory list without checking the folder still exists | **Fixed.** A hit checks the folder and clones again if it's gone. An id whose folder is gone counts as expired. |
+| Adopted clones weren't evicted, so the cache could start over its cap | **Fixed.** Eviction runs at the end of cache setup. |
+| Eviction could remove a clone that a running question is reading | **Fixed.** `RepoRegistry.hold(id)` keeps a clone from being evicted. `/api/ask` holds its codebase for the whole run and releases it however the run ends. The hold is per process: the CLI and the web app sharing a cache folder can't see each other's holds, but either one then gets a clear "open it again" instead of read errors. |
+| `rename` onto an existing folder records the temp copy's size | **Comment added.** It's the same commit checked out the same way, so the size is the same. |
+| `safeResolveReal` fell back to the lexical path on any `realpath` error | **Fixed.** Only "doesn't exist" errors (`ENOENT`, `ENOTDIR`) fall through. Any other error, such as a symlink loop or missing permission, refuses the path. A dangling symlink is refused too. |
