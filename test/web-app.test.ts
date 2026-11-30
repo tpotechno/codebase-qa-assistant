@@ -1,6 +1,8 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
+import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import type { AddressInfo } from "node:net";
 import { fileURLToPath } from "node:url";
@@ -8,6 +10,7 @@ import { DraftStore, createWebApp, parseList, parsePort } from "../src/web-app.t
 import { startHttpServer } from "../src/mcp-server.ts";
 import { GitHubClient } from "../src/github.ts";
 import { mcpToolProvider } from "../src/tool-provider.ts";
+import { RepoRegistry, repoPolicyFromEnv } from "../src/repos.ts";
 import { HEAD_SHA, fakeGitHub, type FakeGitHub } from "./fixtures/fake-github.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -371,4 +374,324 @@ test("hosted mode admits only allowlisted GitHub logins signed in by the platfor
 test("parseList trims and drops blanks", () => {
   assert.deepEqual(parseList(" a, b ,,c "), ["a", "b", "c"]);
   assert.deepEqual(parseList(undefined), []);
+});
+
+test("POST /api/repo opens a folder, and /api/ask with its id answers from that folder", async (t) => {
+  // A small second codebase, plus a registry and an MCP server that serves it by id.
+  const other = await fs.mkdtemp(path.join(os.tmpdir(), "cqa-web-other-"));
+  t.after(() => fs.rm(other, { recursive: true, force: true }));
+  await fs.writeFile(path.join(other, "hello.ts"), "export const greeting = 'from the other repo';\n");
+  const repos = new RepoRegistry({
+    defaultRoot: root,
+    policy: { ...repoPolicyFromEnv("local", {}), cacheDir: path.join(other, ".cache") },
+    github: new GitHubClient({ fetch: gh.fetch }),
+  });
+  const m = await startHttpServer({ root, port: 0, rootFor: (id) => repos.rootFor(id) });
+  t.after(() => new Promise((r) => m.server.close(r)));
+  const app = await startApp({ repos, openTools: (id?: string) => mcpToolProvider(id ? `${m.url}/${id}` : m.url) });
+  t.after(() => new Promise((r) => app.server.close(r)));
+  const post = (p: string, body: unknown, headers: Record<string, string> = {}) =>
+    fetch(app.base + p, { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body) });
+
+  const cfg = await (await fetch(`${app.base}/api/config`)).json();
+  assert.deepEqual(cfg.repoChoice, { local: true, github: true });
+
+  const opened = await post("/api/repo", { location: other });
+  assert.equal(opened.status, 200);
+  const repo = await opened.json();
+  assert.equal(repo.kind, "local");
+  assert.equal(repo.name, path.basename(other));
+
+  anthropicTurns.push(
+    { stop_reason: "tool_use", usage, content: [{ type: "tool_use", id: "s1", name: "search_code", input: { query: "greeting" } }] },
+    { stop_reason: "end_turn", usage, content: [{ type: "text", text: "It greets." }] },
+  );
+  const res = await post("/api/ask", { question: "What does it say?", repoId: repo.id });
+  const text = await res.text();
+  assert.match(text, /hello\.ts:1/, "the tools searched the chosen folder");
+  assert.match(text, /"answer":"It greets\."/);
+
+  // Refusals: bad input, a missing folder, an unknown id, and a cross-site request.
+  assert.equal((await post("/api/repo", { location: "" })).status, 400);
+  assert.equal((await post("/api/repo", { location: "not a location" })).status, 400);
+  assert.equal((await post("/api/repo", { location: path.join(other, "missing") })).status, 404);
+  assert.equal((await post("/api/ask", { question: "hi", repoId: "00000000-0000-4000-8000-000000000000" })).status, 404);
+  assert.equal((await post("/api/repo", { location: other }, { Origin: "https://evil.example" })).status, 403);
+});
+
+test("without a registry, only the built-in repo is offered", async () => {
+  const cfg = await (await fetch(`${base}/api/config`)).json();
+  assert.deepEqual(cfg.repoChoice, { local: false, github: false });
+  assert.equal((await postJson("/api/repo", { location: "acme/widgets" })).status, 403);
+});
+
+test("an unexpected failure opening a repo is a plain 500 that doesn't leak details", async (t) => {
+  const broken = {
+    choice: { local: true, github: true },
+    resolve: async () => {
+      throw new Error("EACCES: permission denied, mkdir '/secret/cache'");
+    },
+    lookup: () => undefined,
+    defaultRepo: () => ({ id: null, name: "x", label: "x", kind: "builtin" }),
+  } as unknown as RepoRegistry;
+  const app = await startApp({ repos: broken });
+  t.after(() => new Promise((r) => app.server.close(r)));
+  const res = await fetch(`${app.base}/api/repo`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ location: "acme/widgets" }) });
+  assert.equal(res.status, 500);
+  assert.deepEqual(await res.json(), { error: "Could not open that codebase." });
+});
+
+test("/api/ask holds the chosen codebase for the run and releases it afterwards", async (t) => {
+  const other = await fs.mkdtemp(path.join(os.tmpdir(), "cqa-web-hold-"));
+  t.after(() => fs.rm(other, { recursive: true, force: true }));
+  await fs.writeFile(path.join(other, "a.ts"), "export const a = 1;\n");
+  const repos = new RepoRegistry({
+    defaultRoot: root,
+    policy: { ...repoPolicyFromEnv("local", {}), cacheDir: path.join(other, ".cache") },
+    github: new GitHubClient({ fetch: gh.fetch }),
+  });
+  // Count holds and releases around the real implementation.
+  let held = 0;
+  let released = 0;
+  const realHold = repos.hold.bind(repos);
+  repos.hold = async (id: string) => {
+    const found = await realHold(id);
+    if (!found) return undefined;
+    held++;
+    return {
+      ...found,
+      release: () => {
+        released++;
+        found.release();
+      },
+    };
+  };
+  const m = await startHttpServer({ root, port: 0, rootFor: (id) => repos.rootFor(id) });
+  t.after(() => new Promise((r) => m.server.close(r)));
+  const app = await startApp({ repos, openTools: (id?: string) => mcpToolProvider(id ? `${m.url}/${id}` : m.url) });
+  t.after(() => new Promise((r) => app.server.close(r)));
+  const post = (p: string, body: unknown) =>
+    fetch(app.base + p, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+
+  const repo = await (await post("/api/repo", { location: other })).json();
+  // One run that succeeds and one whose model call fails: both must release.
+  anthropicTurns.push({ stop_reason: "end_turn", usage, content: [{ type: "text", text: "ok" }] });
+  await (await post("/api/ask", { question: "q", repoId: repo.id })).text();
+  await (await post("/api/ask", { question: "q", repoId: repo.id })).text(); // no scripted turn left: errors
+  assert.equal(held, 2);
+  assert.equal(released, 2);
+});
+
+// ---------- third review: per-visitor limit and cancelling /api/repo ----------
+
+/** Wait (briefly) until cond() is true. */
+async function until(cond: () => boolean, ms = 2_000) {
+  const end = Date.now() + ms;
+  while (!cond()) {
+    if (Date.now() > end) throw new Error("timed out waiting");
+    await new Promise((r) => setTimeout(r, 5));
+  }
+}
+
+/**
+ * A registry whose opens wait until open() is called (or the request is cancelled), so
+ * tests can hold several /api/repo requests in progress. Records each request's signal.
+ */
+function gatedRepos() {
+  const signals: AbortSignal[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  const repos = {
+    choice: { local: true, github: true },
+    resolve: async (_location: string, o: { signal?: AbortSignal } = {}) => {
+      signals.push(o.signal!);
+      await new Promise<void>((resolve, reject) => {
+        gate.then(resolve);
+        o.signal?.addEventListener("abort", () => reject(new Error("cancelled")));
+      });
+      return { id: "00000000-0000-4000-8000-000000000001", name: "x", label: "x", kind: "local" };
+    },
+    hold: async () => undefined,
+    defaultRepo: () => ({ id: null, name: "x", label: "x", kind: "builtin" }),
+  } as unknown as RepoRegistry;
+  return { repos, signals, open: () => release() };
+}
+
+const openRepo = (base: string, headers: Record<string, string> = {}, signal?: AbortSignal) =>
+  fetch(`${base}/api/repo`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...headers },
+    body: JSON.stringify({ location: "acme/widgets" }),
+    signal,
+  });
+
+test("/api/repo limits how many opens one visitor can have in progress", async (t) => {
+  const g = gatedRepos();
+  const app = await startApp({ repos: g.repos, maxOpensPerVisitor: 1 });
+  t.after(() => new Promise((r) => app.server.close(r)));
+
+  const first = openRepo(app.base);
+  await until(() => g.signals.length === 1);
+  const second = await openRepo(app.base);
+  assert.equal(second.status, 429);
+  assert.match((await second.json()).error, /already opening a codebase/);
+  // Without trustProxyHops, a client-supplied X-Forwarded-For can't dodge the limit.
+  assert.equal((await openRepo(app.base, { "X-Forwarded-For": "198.51.100.9" })).status, 429);
+
+  g.open();
+  assert.equal((await first).status, 200);
+  // The finished open frees the visitor's place.
+  assert.equal((await openRepo(app.base)).status, 200);
+});
+
+test("/api/repo tells visitors apart by forwarded address only when told to trust the proxy", async (t) => {
+  const g = gatedRepos();
+  const app = await startApp({ repos: g.repos, maxOpensPerVisitor: 1, trustProxyHops: 1 });
+  t.after(() => new Promise((r) => app.server.close(r)));
+
+  const a = openRepo(app.base, { "X-Forwarded-For": "203.0.113.1" });
+  const b = openRepo(app.base, { "X-Forwarded-For": "203.0.113.2" });
+  await until(() => g.signals.length === 2); // two visitors, one open each: both accepted
+  assert.equal((await openRepo(app.base, { "X-Forwarded-For": "203.0.113.1" })).status, 429);
+  g.open();
+  assert.equal((await a).status, 200);
+  assert.equal((await b).status, 200);
+});
+
+test("closing the page cancels its open and frees the visitor's place", async (t) => {
+  const g = gatedRepos();
+  const app = await startApp({ repos: g.repos, maxOpensPerVisitor: 1 });
+  t.after(() => new Promise((r) => app.server.close(r)));
+
+  const leave = new AbortController();
+  const abandoned = openRepo(app.base, {}, leave.signal).catch(() => undefined);
+  await until(() => g.signals.length === 1);
+  assert.equal(g.signals[0].aborted, false);
+  leave.abort(); // the browser goes away mid-download
+  await until(() => g.signals[0].aborted);
+  await abandoned;
+
+  // The cancelled open no longer counts against the visitor.
+  const next = openRepo(app.base);
+  await until(() => g.signals.length === 2);
+  g.open();
+  assert.equal((await next).status, 200);
+});
+
+test("if opening the answer stream fails, the run slot and the codebase hold are still released", async (t) => {
+  const other = await fs.mkdtemp(path.join(os.tmpdir(), "cqa-web-stream-"));
+  t.after(() => fs.rm(other, { recursive: true, force: true }));
+  const repos = new RepoRegistry({
+    defaultRoot: root,
+    policy: { ...repoPolicyFromEnv("local", {}), cacheDir: path.join(other, ".cache") },
+    github: new GitHubClient({ fetch: gh.fetch }),
+  });
+  let released = 0;
+  const realHold = repos.hold.bind(repos);
+  repos.hold = async (id: string) => {
+    const found = await realHold(id);
+    return found && { ...found, release: () => (released++, found.release()) };
+  };
+  // One run at a time, so a leaked slot would turn the next question into a 429.
+  const app = await startApp({ repos, maxConcurrentRuns: 1 });
+  t.after(() => new Promise((r) => app.server.close(r)));
+  const post = (p: string, body: unknown) =>
+    fetch(app.base + p, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const repo = await (await post("/api/repo", { location: other })).json();
+
+  // Make the next SSE writeHead throw, as a broken socket or a header bug could.
+  const original = http.ServerResponse.prototype.writeHead;
+  let armed = true;
+  http.ServerResponse.prototype.writeHead = function (this: http.ServerResponse, ...args: unknown[]) {
+    if (armed && args[0] === 200 && JSON.stringify(args[1] ?? "").includes("text/event-stream")) {
+      armed = false;
+      throw new Error("writeHead failed");
+    }
+    return (original as (...a: unknown[]) => http.ServerResponse).apply(this, args);
+  } as typeof original;
+  t.after(() => (http.ServerResponse.prototype.writeHead = original));
+
+  const failed = await post("/api/ask", { question: "q", repoId: repo.id });
+  assert.equal(failed.status, 500);
+  assert.deepEqual(await failed.json(), { error: "Could not start the response." });
+  assert.equal(released, 1, "the hold was released");
+
+  // The slot was freed too: the next question runs.
+  anthropicTurns.push({ stop_reason: "end_turn", usage, content: [{ type: "text", text: "ok" }] });
+  const next = await post("/api/ask", { question: "q", repoId: repo.id });
+  assert.equal(next.status, 200);
+  assert.match(await next.text(), /"answer":"ok"/);
+  assert.equal(released, 2);
+});
+
+// ---------- fifth review: /api/ask's hold, and visitor keys ----------
+
+test("/api/ask releases the hold when the run limit refuses it, and answers 500 if checking fails", async (t) => {
+  let held = 0;
+  let released = 0;
+  const repos = {
+    choice: { local: true, github: true },
+    hold: async (id: string) => {
+      if (id === "00000000-0000-4000-8000-00000000000e") throw new Error("EIO: i/o error, stat");
+      held++;
+      return { root, info: { id, name: "x", label: "x", kind: "local" }, release: () => released++ };
+    },
+    defaultRepo: () => ({ id: null, name: "x", label: "x", kind: "builtin" }),
+  } as unknown as RepoRegistry;
+  // No runs allowed, so every question is refused by the run limit after the hold is taken.
+  const app = await startApp({ repos, maxConcurrentRuns: 0 });
+  t.after(() => new Promise((r) => app.server.close(r)));
+  const ask = (repoId: string) =>
+    fetch(`${app.base}/api/ask`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ question: "q", repoId }) });
+
+  const busy = await ask("00000000-0000-4000-8000-000000000001");
+  assert.equal(busy.status, 429);
+  assert.equal(held, 1);
+  assert.equal(released, 1, "the refused run released its hold");
+
+  const broken = await ask("00000000-0000-4000-8000-00000000000e");
+  assert.equal(broken.status, 500);
+  assert.deepEqual(await broken.json(), { error: "Could not check that codebase." });
+  assert.equal(released, 1, "nothing was held, so nothing to release");
+});
+
+test("signed-in users get their own /api/repo limit, separate from addresses", async (t) => {
+  const g = gatedRepos();
+  const principal = (login: string) =>
+    Buffer.from(JSON.stringify({ auth_typ: "github", claims: [{ typ: "urn:github:login", val: login }] })).toString("base64");
+  const app = await startApp({ repos: g.repos, maxOpensPerVisitor: 1, allowedUsers: ["ann", "bob"] });
+  t.after(() => new Promise((r) => app.server.close(r)));
+  const as = (login: string) => ({ "X-MS-CLIENT-PRINCIPAL": principal(login) });
+
+  const ann = openRepo(app.base, as("ann"));
+  const bob = openRepo(app.base, as("bob")); // same address, different user: not blocked
+  await until(() => g.signals.length === 2);
+  const annAgain = await openRepo(app.base, as("ANN")); // logins are case-insensitive
+  assert.equal(annAgain.status, 429);
+  g.open();
+  assert.equal((await ann).status, 200);
+  assert.equal((await bob).status, 200);
+});
+
+test("a proxied anonymous /api/repo request without TRUST_PROXY_HOPS logs one warning", async (t) => {
+  const logged: string[] = [];
+  const realError = console.error;
+  console.error = (...args: unknown[]) => void logged.push(args.map(String).join(" "));
+  t.after(() => (console.error = realError));
+  const warnings = () => logged.filter((l) => /TRUST_PROXY_HOPS is not set/.test(l)).length;
+
+  const g = gatedRepos();
+  g.open(); // opens finish at once
+  const untrusted = await startApp({ repos: g.repos });
+  t.after(() => new Promise((r) => untrusted.server.close(r)));
+  assert.equal((await openRepo(untrusted.base)).status, 200);
+  assert.equal(warnings(), 0, "a direct request (no proxy) says nothing");
+  await openRepo(untrusted.base, { "X-Forwarded-For": "203.0.113.7" });
+  await openRepo(untrusted.base, { "X-Forwarded-For": "203.0.113.8" });
+  assert.equal(warnings(), 1, "warned once, not per request");
+
+  const trusted = await startApp({ repos: g.repos, trustProxyHops: 1 });
+  t.after(() => new Promise((r) => trusted.server.close(r)));
+  await openRepo(trusted.base, { "X-Forwarded-For": "203.0.113.9" });
+  assert.equal(warnings(), 1, "no warning when the proxy is trusted");
 });

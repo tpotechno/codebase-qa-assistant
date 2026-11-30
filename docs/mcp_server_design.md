@@ -79,7 +79,7 @@ MCP addresses all three: it defines a standard contract for listing and calling 
 | Tool | Input | Returns |
 |---|---|---|
 | `search_code` | `query`, `k` (1–25), `path_glob` | Up to k hits as file:line with one line of context on each side |
-| `read_file` | `path`, `start`, `end` | Numbered lines, at most 200 per call, with a hint to page further; refuses paths outside the repo |
+| `read_file` | `path`, `start`, `end` | Numbered lines, at most 200 per call, with a hint to page further; refuses paths outside the repo, including through symlinks (a real-path check, added in Phase 6); since Phase 6 also refuses anything that isn't a regular file (folders, pipes, devices) and files over 10 MB |
 | `search_docs` | `query`, `k` (1–10) | Ranked documentation passages, each with file:line, heading path, and score |
 
 ## 4. How it works
@@ -106,7 +106,7 @@ Documents are split at Markdown headings (ignoring heading-like lines inside fen
 
 | Risk | Mitigation |
 |---|---|
-| Reading files outside the repository | Every path is resolved against `REPO_PATH` and rejected if it escapes the root (relative or absolute). Covered by tests in-process and over HTTP. |
+| Reading files outside the repository | Every path is resolved against `REPO_PATH` and rejected if it escapes the root (relative or absolute). Covered by tests in-process and over HTTP. Since Phase 6, the real path is checked too (`safeResolveReal`), so a symlink or junction inside the repo can't lead out of it; see [repo_selection_design.md](repo_selection_design.md). |
 | Unauthorized access to the server | Optional bearer token checked with a constant-time comparison. Unauthenticated requests get HTTP 401. |
 | Accidental public exposure | Binds to `127.0.0.1` by default. The server refuses to start on any non-local address unless `MCP_AUTH_TOKEN` is set. |
 | DNS-rebinding attacks from a browser | The MCP SDK's Express app enables host-header validation automatically for local binds. |

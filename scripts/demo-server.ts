@@ -12,6 +12,8 @@
  *   DEMO_HOST     address to bind (default 127.0.0.1; the container uses 0.0.0.0)
  *   DEMO_PORT     port (default 3335)
  *   PUBLIC_HOSTS  comma-separated public host names to answer to, e.g. the Container App's FQDN
+ *   TRUST_PROXY_HOPS  proxies in front of the app (1 behind Container Apps ingress), so each
+ *                 visitor gets their own limit on opening codebases; unset, visitors share one
  */
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -19,6 +21,8 @@ import { startHttpServer } from "../src/mcp-server.ts";
 import { GitHubClient } from "../src/github.ts";
 import { mcpToolProvider } from "../src/tool-provider.ts";
 import { createWebApp, parsePort } from "../src/web-app.ts";
+import { RepoRegistry, parsePositiveInt, repoPolicyFromEnv } from "../src/repos.ts";
+import { scriptedAnthropic } from "./demo-model.ts";
 import { fakeGitHub } from "../test/fixtures/fake-github.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -29,75 +33,9 @@ const publicHosts = (process.env.PUBLIC_HOSTS ?? "")
   .split(",")
   .map((h) => h.trim().toLowerCase())
   .filter(Boolean);
+// 0 (unset) means "trust no proxy"; see WebAppDeps.trustProxyHops.
+const trustProxyHops = parsePositiveInt(process.env.TRUST_PROXY_HOPS, 0, "TRUST_PROXY_HOPS");
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-const usage = { input_tokens: 2_400, output_tokens: 310 };
-
-const ANSWER = `The review agent is read-only by construction, not by instruction. Three settings in \`buildReviewOptions\` do the work (\`src/review.ts:129\`):
-
-1. **No built-in tools.** \`tools: []\` removes Claude Code's shell and file-editing tools entirely.
-2. **An explicit allowlist.** \`allowedTools: REVIEW_TOOLS\` lists only \`get_pr\`, \`get_pr_diff\`, \`search_code\`, \`read_file\`, and \`search_docs\` (\`src/review.ts:19\`). \`post_review\` is deliberately absent.
-3. **Deny by default.** \`permissionMode: "dontAsk"\` means anything outside the allowlist is refused rather than prompted.
-
-It is also isolated from the machine it runs on: \`settingSources: []\` ignores local Claude settings, \`strictMcpConfig: true\` admits only this project's MCP server, and \`agentEnv()\` strips inherited Claude Code session variables.
-
-Posting happens outside the agent. The review comes back as JSON, and the command (or the **Post to GitHub** button) publishes it with \`head_sha\`, so it is refused if the PR has new commits.`;
-
-/** Scripted turns for /api/ask. Tool calls run for real against this repo. */
-function scriptedAnthropic() {
-  let turns: any[] = [];
-  const reset = () => {
-    turns = [
-      {
-        stop_reason: "tool_use",
-        usage,
-        content: [
-          { type: "text", text: "I'll find where the review agent's permissions are configured." },
-          { type: "tool_use", id: "t1", name: "search_code", input: { query: "allowedTools", k: 5 } },
-        ],
-      },
-      {
-        stop_reason: "tool_use",
-        usage,
-        content: [{ type: "tool_use", id: "t2", name: "read_file", input: { path: "src/review.ts", start: 129, end: 160 } }],
-      },
-      {
-        stop_reason: "tool_use",
-        usage,
-        content: [{ type: "tool_use", id: "t3", name: "search_docs", input: { query: "agent never gets the write tool" } }],
-      },
-      { stop_reason: "end_turn", usage, content: [{ type: "text", text: ANSWER }] },
-    ];
-  };
-  return {
-    messages: {
-      create: async () => {
-        throw new Error("demo streams only");
-      },
-      stream: () => {
-        if (!turns.length) reset();
-        const msg = turns.shift();
-        const listeners: Array<(d: string) => void> = [];
-        return {
-          on(event: string, cb: (d: string) => void) {
-            if (event === "text") listeners.push(cb);
-            return this;
-          },
-          async finalMessage() {
-            await sleep(500);
-            for (const block of msg.content) {
-              if (block.type !== "text") continue;
-              for (const piece of block.text.match(/[\s\S]{1,6}/g) ?? []) {
-                listeners.forEach((l) => l(piece));
-                await sleep(12);
-              }
-            }
-            return msg;
-          },
-        };
-      },
-    },
-  };
-}
 
 const REVIEW = {
   summary:
@@ -150,10 +88,23 @@ const fetchGitHub: typeof gh.fetch = (url, init) => {
   return gh.fetch(url, init);
 };
 const github = new GitHubClient({ token: "demo", fetch: fetchGitHub });
-const mcp = await startHttpServer({ root, port: 0, github });
+
+// Visitors may open public GitHub repos to see the tools run on them. This uses the real,
+// unauthenticated GitHub API (not the fake above, which serves only the sample PR), with
+// the demo's tight limits: public repos only, small, one download at a time, no folders.
+const repos = new RepoRegistry({ defaultRoot: root, policy: repoPolicyFromEnv("demo"), github: new GitHubClient() });
+const mcp = await startHttpServer({ root, port: 0, github, rootFor: (id) => repos.rootFor(id) });
 const allowedHosts = [`localhost:${port}`, `127.0.0.1:${port}`, ...publicHosts];
 if (bindHost !== "127.0.0.1" && bindHost !== "localhost" && publicHosts.length === 0) {
   console.error(`Listening on ${bindHost} but PUBLIC_HOSTS is empty, so only localhost requests will be answered.`);
+}
+// Public, anonymous and behind a proxy: without TRUST_PROXY_HOPS every visitor shares the
+// proxy's address, so they share one limit on opening codebases. infra/main.bicep sets it.
+if (bindHost !== "127.0.0.1" && bindHost !== "localhost" && !trustProxyHops) {
+  console.error(
+    `Listening on ${bindHost} without TRUST_PROXY_HOPS: behind a proxy, all visitors share one limit on opening codebases. ` +
+      "Set TRUST_PROXY_HOPS=1 behind Azure Container Apps ingress.",
+  );
 }
 
 createWebApp({
@@ -162,17 +113,20 @@ createWebApp({
   github,
   canPost: true,
   maxBudgetUsd: 1,
-  openTools: () => mcpToolProvider(mcp.url),
+  openTools: (repoId) => mcpToolProvider(repoId ? `${mcp.url}/${repoId}` : mcp.url),
+  repos,
+  trustProxyHops,
   mcp: { url: mcp.url },
   allowedHosts,
   demo: true,
   // Visitors share one instance; scripted runs are cheap, so allow a few at once.
   maxConcurrentRuns: 8,
   staticDir: path.resolve(root, "web/dist/web/browser"),
-  anthropic: scriptedAnthropic() as any,
+  anthropic: scriptedAnthropic(repos.defaultRepo().label) as any,
   reviewQuery: scriptedReview(),
 }).listen(port, bindHost, () => {
   console.error(`Demo UI (scripted, no API key needed): http://localhost:${port}`);
   if (publicHosts.length) console.error(`Also answering to: ${publicHosts.join(", ")}`);
   console.error("Try the review with: acme/widgets#7");
+  console.error("Ask about another codebase by entering a public GitHub repo, e.g. octocat/Hello-World");
 });

@@ -8,11 +8,13 @@ import { runAgent } from "./agent.ts";
 import { StaleHeadError, formatPrRef, parsePrRef, type GitHubClient, type PrRef, type PostReviewResult } from "./github.ts";
 import { formatReviewMarkdown, inlineCommentBody, runReview, type Review, type ReviewOptions } from "./review.ts";
 import type { ToolProvider } from "./tool-provider.ts";
+import { RepoError, type RepoRegistry } from "./repos.ts";
 
 /**
  * HTTP API behind the Angular UI.
  *
  *   GET  /api/config        what the UI needs to render (repo, model, whether posting is possible)
+ *   POST /api/repo          opens a codebase to ask about (local folder or GitHub repo)
  *   POST /api/ask           streams an answer as Server-Sent Events
  *   POST /api/review        streams a PR review as Server-Sent Events
  *   POST /api/review/post   publishes a draft this server produced, by id, at most once
@@ -29,8 +31,23 @@ export interface WebAppDeps {
   /** True when a GitHub token is configured, so /api/review/post can work. */
   canPost: boolean;
   maxBudgetUsd: number;
-  /** Tool source for /api/ask; the caller owns its lifecycle. */
-  openTools: () => Promise<ToolProvider>;
+  /**
+   * Tool source for /api/ask; the caller owns its lifecycle. `repoId` is a chosen repo's id
+   * from `repos` (already checked to exist); omitted means the server's own repository.
+   */
+  openTools: (repoId?: string) => Promise<ToolProvider>;
+  /** Lets the person choose which codebase to ask about. Unset: only the built-in repo. */
+  repos?: RepoRegistry;
+  /**
+   * How many reverse proxies sit in front of the app (Express's "trust proxy" hop count),
+   * e.g. 1 behind Azure Container Apps ingress. Only used to tell anonymous visitors apart
+   * for the /api/repo limit (req.ip then comes from X-Forwarded-For). Unset: req.ip is the
+   * connecting address; behind a proxy that is the proxy, so anonymous visitors share one
+   * limit (stricter, never looser). Signed-in users are always told apart by login.
+   */
+  trustProxyHops?: number;
+  /** Opens (/api/repo) one visitor may have in progress at once. Default 2. */
+  maxOpensPerVisitor?: number;
   /** MCP server the review agent connects to. */
   mcp: { url: string; token?: string };
   /** Hosts (host:port) the server answers to. Requests with any other Host are rejected. */
@@ -122,6 +139,19 @@ function openStream(req: Request, res: Response, timeoutMs: number) {
     if (!res.writableEnded) res.end();
   };
   return { send, fail, end, abort };
+}
+
+type Stream = ReturnType<typeof openStream>;
+
+/**
+ * Report a failure on an SSE route: on the stream if it opened, otherwise (opening it threw)
+ * as a plain 500, if nothing was sent yet. The cause is logged, not shown.
+ */
+function failStream(res: Response, stream: Stream | undefined, e: unknown): void {
+  if (stream) return stream.fail(e);
+  console.error(`Could not open the response stream: ${(e as Error).message}`);
+  if (!res.headersSent) res.status(500).json({ error: "Could not start the response." });
+  else res.end();
 }
 
 /**
@@ -306,7 +336,9 @@ export class DraftStore {
   }
 }
 
-const askBody = z.object({ question: z.string().trim().min(1).max(4_000) });
+// repoId: from /api/repo; omitted means the server's own repository.
+const askBody = z.object({ question: z.string().trim().min(1).max(4_000), repoId: z.string().uuid().optional() });
+const repoBody = z.object({ location: z.string().trim().min(1).max(500) });
 const reviewBody = z.object({ pr: z.string().trim().min(1).max(300) });
 const postBody = z.object({ draftId: z.string().uuid() });
 
@@ -318,6 +350,9 @@ const badRequest = (res: Response, error: z.ZodError | Error) =>
 export function createWebApp(deps: WebAppDeps): Express {
   const app = express();
   app.disable("x-powered-by");
+  // Only affects req.ip (and so the per-visitor limit below). The Host check reads the Host
+  // header itself, so trusting X-Forwarded-Host here can't loosen it.
+  if (deps.trustProxyHops) app.set("trust proxy", deps.trustProxyHops);
   app.use(securityHeaders);
   // Health checks come from the hosting platform by IP, so they are answered before the Host check.
   app.get("/healthz", (_req, res) => {
@@ -349,19 +384,105 @@ export function createWebApp(deps: WebAppDeps): Express {
       maxBudgetUsd: deps.maxBudgetUsd,
       demo: Boolean(deps.demo),
       user: (res.locals.user as string | undefined) ?? null,
+      // What the codebase field may accept; both false means the UI hides it.
+      repoChoice: deps.repos?.choice ?? { local: false, github: false },
     });
+  });
+
+  // Opens in progress per visitor: a signed-in login, or else the client address.
+  const opening = new Map<string, number>();
+  const maxOpens = deps.maxOpensPerVisitor ?? 2;
+  let warnedUntrustedProxy = false; // see /api/repo: logged at most once per app
+
+  // Open a codebase: validates the location against the server's policy and, for GitHub,
+  // downloads it (which can take a while). The answer's id is sent with each question.
+  app.post("/api/repo", async (req, res) => {
+    if (!deps.repos) return res.status(403).json({ error: "This server only answers about its own repository." });
+    const parsed = repoBody.safeParse(req.body);
+    if (!parsed.success) return badRequest(res, parsed.error);
+
+    // Per-visitor limit: the registry's download slots and queue are shared by everyone, so
+    // one visitor asking for many repos at once can't take them all. Two (not one), so a
+    // person who cancels and immediately retries isn't refused while the first request is
+    // still winding down.
+    // Logins and addresses are kept apart by prefix, so no login can ever share a bucket with
+    // an address, whatever a future sign-in method allows in names. req.ip is undefined only
+    // when the connection is already gone; those few requests share one bucket.
+    const login = res.locals.user as string | undefined;
+    const visitor = login ? `user:${login.toLowerCase()}` : `ip:${req.ip ?? "unknown"}`;
+    // An anonymous request that came through a proxy (it carries X-Forwarded-For) while no
+    // proxy is trusted: req.ip is then the proxy's address, so every anonymous visitor shares
+    // this one limit. Say so once in the log, wherever the app runs (the demo server also
+    // warns at startup; infra/main.bicep sets TRUST_PROXY_HOPS=1 for the demo).
+    if (!login && !deps.trustProxyHops && req.headers["x-forwarded-for"] && !warnedUntrustedProxy) {
+      warnedUntrustedProxy = true;
+      console.error(
+        "Warning: /api/repo requests arrive through a proxy (X-Forwarded-For) but TRUST_PROXY_HOPS is not set, " +
+          "so all anonymous visitors share one limit on opening codebases. Set TRUST_PROXY_HOPS=1 behind Azure Container Apps ingress.",
+      );
+    }
+    const mine = opening.get(visitor) ?? 0;
+    if (mine >= maxOpens) {
+      return res.status(429).json({ error: "You're already opening a codebase. Wait for it to finish." });
+    }
+    opening.set(visitor, mine + 1);
+
+    // The person can give up (close the page, or pick another codebase). Then their wait
+    // ends, and a download nobody else wants is stopped instead of holding a slot until it
+    // times out. "close" also fires after a normal response; writableFinished tells them apart.
+    const cancel = new AbortController();
+    res.on("close", () => {
+      if (!res.writableFinished) cancel.abort();
+    });
+    try {
+      res.json(await deps.repos.resolve(parsed.data.location, { signal: cancel.signal }));
+    } catch (e) {
+      if (cancel.signal.aborted) return; // the person left: there's no one to answer
+      // RepoErrors are written for the person; anything else is unexpected, so log it.
+      if (e instanceof RepoError) return res.status(e.status).json({ error: e.message });
+      console.error(`Opening a repository failed: ${(e as Error).message}`);
+      res.status(500).json({ error: "Could not open that codebase." });
+    } finally {
+      const left = (opening.get(visitor) ?? 1) - 1;
+      if (left > 0) opening.set(visitor, left);
+      else opening.delete(visitor);
+    }
   });
 
   app.post("/api/ask", async (req, res) => {
     const parsed = askBody.safeParse(req.body);
     if (!parsed.success) return badRequest(res, parsed.error);
-    if (!claimRun(res)) return;
+    // Check the chosen repo before opening the stream, so an expired id is a plain 404. The
+    // check also takes a hold for the whole run, so a download for someone else can't evict
+    // its clone while this question is still reading it (released in finally, or below).
+    const { repoId } = parsed.data;
+    let chosen: Awaited<ReturnType<RepoRegistry["hold"]>>;
+    try {
+      chosen = repoId ? await deps.repos?.hold(repoId) : undefined;
+    } catch (e) {
+      // hold() only stats a folder, but if that ever throws, answer plainly rather than
+      // leaving it to the framework's default error page. Nothing is held yet.
+      console.error(`Checking the chosen codebase failed: ${(e as Error).message}`);
+      return res.status(500).json({ error: "Could not check that codebase." });
+    }
+    if (repoId && !chosen) {
+      return res.status(404).json({ error: "That codebase is no longer open. Load it again." });
+    }
+    if (!claimRun(res)) {
+      chosen?.release();
+      return;
+    }
 
-    const { send, fail, end, abort } = openStream(req, res, runTimeoutMs);
+    // Everything after the run slot and the hold are taken is inside the try, opening the
+    // stream included, so the finally always releases both, whatever throws.
+    let stream: Stream | undefined;
     let tools: ToolProvider | undefined;
     try {
-      tools = await deps.openTools();
+      stream = openStream(req, res, runTimeoutMs);
+      const { send, abort } = stream;
+      tools = await deps.openTools(repoId);
       const result = await untilAborted(runAgent(parsed.data.question, {
+        repoLabel: (chosen?.info ?? deps.repos?.defaultRepo())?.label,
         model: deps.model,
         tools,
         client: deps.anthropic,
@@ -372,10 +493,11 @@ export function createWebApp(deps: WebAppDeps): Express {
       }), abort.signal);
       send("done", { answer: result.answer, turns: result.turns, toolCalls: result.toolCalls, usage: result.usage });
     } catch (e) {
-      fail(e);
+      failStream(res, stream, e);
     } finally {
       await tools?.close().catch(() => {});
-      end();
+      chosen?.release(); // called on the object, as on the early return above
+      stream?.end();
       activeRuns--; // released last, so the cap counts the MCP connection too
     }
   });
@@ -391,8 +513,11 @@ export function createWebApp(deps: WebAppDeps): Express {
     }
     if (!claimRun(res)) return;
 
-    const { send, fail, end, abort } = openStream(req, res, runTimeoutMs);
+    // As in /api/ask: the stream is opened inside the try, so the run slot is always freed.
+    let stream: Stream | undefined;
     try {
+      stream = openStream(req, res, runTimeoutMs);
+      const { send, abort } = stream;
       // Read the PR first: validates it exists and pins the commit the review is based on.
       // fresh: start from the PR's current head, not a cached snapshot, or posting would be
       // refused as "new commits" for a review that really did see the latest code.
@@ -417,9 +542,9 @@ export function createWebApp(deps: WebAppDeps): Express {
         headSha: pr.headSha,
       });
     } catch (e) {
-      fail(e);
+      failStream(res, stream, e);
     } finally {
-      end();
+      stream?.end();
       activeRuns--;
     }
   });

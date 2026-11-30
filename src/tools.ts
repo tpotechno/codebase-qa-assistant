@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import type { FileHandle } from "node:fs/promises";
 import path from "node:path";
 import type Anthropic from "@anthropic-ai/sdk";
 import { searchDocsText } from "./docs.ts";
@@ -19,6 +20,8 @@ const TEXT_EXTS = new Set([
 const MAX_FILES_SCANNED = 5_000;
 const MAX_FILE_BYTES = 512 * 1024;
 const READ_WINDOW = 200;
+/** Largest file read_file will open (it reads the whole file to number its lines). */
+const MAX_READ_BYTES = 10 * 1024 * 1024;
 
 /** Resolve the repo root at call time so tests and callers can change it. */
 export function repoRoot(): string {
@@ -31,11 +34,79 @@ export function repoRoot(): string {
  */
 export function safeResolve(root: string, relPath: string): string {
   const resolved = path.resolve(root, relPath);
-  const rel = path.relative(root, resolved);
-  if (rel.startsWith("..") || path.isAbsolute(rel)) {
+  if (!isInside(root, resolved)) {
     throw new Error(`Path "${relPath}" is outside the repository root.`);
   }
   return resolved;
+}
+
+/**
+ * True when `target` is `root` itself or somewhere below it. Both must already be absolute.
+ * Shared by safeResolve, the real-path check below and the repo allowlist in repos.ts.
+ *
+ * The test is on whole path segments: the relative path escapes only if it *is* ".." or
+ * starts with ".." followed by a separator. A plain startsWith("..") would also refuse
+ * legitimate names inside the root such as "..cache" or "...notes".
+ */
+export function isInside(root: string, target: string): boolean {
+  const rel = path.relative(root, target);
+  if (path.isAbsolute(rel)) return false; // e.g. another drive on Windows
+  return rel !== ".." && !rel.startsWith(`..${path.sep}`);
+}
+
+/**
+ * safeResolve, then the same containment check on the *real* path, with symlinks resolved.
+ * The lexical check alone can be fooled by a symlink inside the repo that points outside
+ * it (e.g. `notes.txt -> /etc/passwd`). That matters once the repo can be any folder or a
+ * clone of an untrusted GitHub repo. The root is real-pathed too, so a repo that is itself
+ * reached through a symlink or junction still works.
+ */
+export async function safeResolveReal(root: string, relPath: string): Promise<string> {
+  return (await resolveChecked(root, relPath)).real;
+}
+
+/**
+ * Both forms of a checked path: `lexical` (the path as asked for, inside the root) and
+ * `real` (symlinks resolved, also inside the root). readFile reads `real` and labels the
+ * result from `lexical`, both from this one check.
+ */
+async function resolveChecked(root: string, relPath: string): Promise<{ lexical: string; real: string }> {
+  const lexical = safeResolve(root, relPath);
+  // The caller reads the returned real path, not the lexical one, so a symlink swapped in
+  // after this check can't redirect the read. A path that appears between the two steps is
+  // the remaining (narrow) window; GitHub clones have no symlinks at all (core.symlinks=false).
+  let real: string;
+  try {
+    real = await fs.realpath(lexical);
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    // Only "it isn't there" falls through, so the caller's read reports "could not read".
+    // Anything else (a symlink loop, no permission to look) means the real path couldn't
+    // be checked, so the path is refused rather than read unchecked.
+    if (code !== "ENOENT" && code !== "ENOTDIR") {
+      throw new Error(`Path "${relPath}" could not be checked (${code ?? "unknown error"}).`);
+    }
+    // A dangling symlink also reports ENOENT, but the link itself exists. Refuse it: its
+    // target could be created outside the repo between this check and the read.
+    if (await fs.lstat(lexical).then((s) => s.isSymbolicLink(), () => false)) {
+      throw new Error(`Path "${relPath}" is a link to something that doesn't exist.`);
+    }
+    real = lexical;
+  }
+  // The root's own real path. If it can't be resolved (the folder was deleted, or access to
+  // it was removed), nothing can be confirmed to be inside it, so refuse explicitly rather
+  // than compare against the unresolved root.
+  let realRoot: string;
+  try {
+    realRoot = await fs.realpath(root);
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code ?? "unknown error";
+    throw new Error(`The repository root could not be checked (${code}); open the codebase again.`);
+  }
+  if (!isInside(realRoot, real)) {
+    throw new Error(`Path "${relPath}" is outside the repository root.`);
+  }
+  return { lexical, real };
 }
 
 const toPosix = (p: string) => p.split(path.sep).join("/");
@@ -99,18 +170,37 @@ export async function searchCode(input: SearchInput, root = repoRoot()): Promise
 
 export async function readFile(input: ReadInput, root = repoRoot()): Promise<string> {
   if (!input.path) return "Error: path is required.";
-  let full: string;
+  let checked: { lexical: string; real: string };
   try {
-    full = safeResolve(root, input.path);
+    // Real-path check: refuses symlinks that lead out of the repo, not just "../" paths.
+    checked = await resolveChecked(root, input.path);
   } catch (e) {
     return `Error: ${(e as Error).message}`;
   }
 
+  // Open once, check what was opened, and read from that same handle, so the checks below
+  // can't be sidestepped by swapping the file between a stat and the read.
+  // O_NONBLOCK: opening a FIFO (named pipe) for reading would otherwise wait for a writer
+  // and hang the tool. It has no effect on regular files. (Windows has no FIFOs or flag.)
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0);
+  let handle: FileHandle | undefined;
   let text: string;
   try {
-    text = await fs.readFile(full, "utf8");
+    handle = await fs.open(checked.real, flags);
+    const stat = await handle.stat();
+    // Only regular files: not folders, devices, sockets or pipes, which a local folder can hold.
+    if (!stat.isFile()) return `Error: "${input.path}" is not a regular file.`;
+    // The file is read whole to number its lines, so very large files are refused rather
+    // than loaded into memory on every call. Repos may be hundreds of MB; source files rarely
+    // pass a few hundred KB.
+    if (stat.size > MAX_READ_BYTES) {
+      return `Error: "${input.path}" is ${(stat.size / 1024 / 1024).toFixed(1)} MB; read_file reads files up to ${MAX_READ_BYTES / 1024 / 1024} MB. Use search_code to find the part you need.`;
+    }
+    text = await handle.readFile("utf8");
   } catch {
     return `Error: could not read "${input.path}".`;
+  } finally {
+    await handle?.close().catch(() => {});
   }
 
   const lines = text.split(/\r?\n/);
@@ -127,7 +217,10 @@ export async function readFile(input: ReadInput, root = repoRoot()): Promise<str
     end < lines.length
       ? `\n\n[showing lines ${start}-${end} of ${lines.length}; request another range with start/end]`
       : "";
-  return `${toPosix(path.relative(root, full))} (lines ${start}-${end} of ${lines.length})\n${body}${more}`;
+  // Label the result with the path as the model asked for it, relative to the root it knows
+  // about, from the same check that chose what to read. A path through an in-repo link
+  // (e.g. docs -> documentation) keeps the name the model used, so its follow-up calls match.
+  return `${toPosix(path.relative(root, checked.lexical))} (lines ${start}-${end} of ${lines.length})\n${body}${more}`;
 }
 
 // ---------- Tool definitions sent to Claude ----------

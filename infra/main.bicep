@@ -100,6 +100,11 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = {
             { name: 'DEMO_PORT', value: string(port) }
             // The server only answers requests addressed to its own host name.
             { name: 'PUBLIC_HOSTS', value: '${appName}.${env.properties.defaultDomain}' }
+            // One proxy (Container Apps ingress) sits in front of the app. Ingress appends the
+            // client's address to X-Forwarded-For and only the rightmost entry comes from Azure
+            // (Microsoft Learn: ingress overview), which is the one Express trusts with 1 hop.
+            // Lets the per-visitor limit on opening codebases tell anonymous visitors apart.
+            { name: 'TRUST_PROXY_HOPS', value: '1' }
           ]
           probes: [
             { type: 'Startup', httpGet: { path: '/healthz', port: port }, periodSeconds: 2, failureThreshold: 30 }
