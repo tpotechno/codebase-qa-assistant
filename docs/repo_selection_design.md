@@ -8,7 +8,7 @@ Codebase Q&A and PR Review Assistant, Phase 6
 | Repository | github.com/tpotechno/codebase-qa-assistant |
 | Version | 0.7.0 (Phase 6) |
 | Date | November 26, 2026 |
-| Status | In review (PR #11); 142 server tests (4 skipped on Windows) and 25 Angular tests passing; all five AI reviews' findings are addressed (section 8) |
+| Status | In review (PR #11); 143 server tests (4 skipped on Windows) and 25 Angular tests passing; all five AI reviews' findings are addressed (section 8) |
 
 PDF version: [repo_selection_design.pdf](repo_selection_design.pdf) · Plan: [repo_selection_plan.md](repo_selection_plan.md) · Earlier phases: [mcp_server_design.md](mcp_server_design.md), [web_ui_design.md](web_ui_design.md), [azure_design.md](azure_design.md)
 
@@ -270,3 +270,4 @@ Two suggestions and a nit:
 | `release` pulled off the hold object; `COMMIT_ID` declared below its use | **Tidied** (consistency and readability only). |
 | The symlink swap window in `read_file` for local folders | **No change.** Using it needs write access to a folder the person chose on their own machine at the exact moment of the read; clones have no symlinks. A second `realpath` or `O_NOFOLLOW` (last component only) wouldn't close it fully. Dangling and looping links are already tested. |
 | Anonymous demo visitors share a limit without `TRUST_PROXY_HOPS`; add a global cap | **Already in place.** `infra/main.bicep` sets it, the demo warns at startup without it, and the registry's slot and queue limits are the global cap. |
+| (raised again) Nothing in the web app itself warns when `TRUST_PROXY_HOPS` is missing | **Added** in `web-app.ts`, where the limit lives, so it covers any server built on it. The first anonymous `/api/repo` request that arrives through a proxy (it carries `X-Forwarded-For`) while no proxy is trusted logs one warning. It detects the actual condition instead of guessing from the bind address. Tested: no warning for direct requests or with the proxy trusted, and one warning however many requests follow. |

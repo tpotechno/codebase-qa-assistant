@@ -392,6 +392,7 @@ export function createWebApp(deps: WebAppDeps): Express {
   // Opens in progress per visitor: a signed-in login, or else the client address.
   const opening = new Map<string, number>();
   const maxOpens = deps.maxOpensPerVisitor ?? 2;
+  let warnedUntrustedProxy = false; // see /api/repo: logged at most once per app
 
   // Open a codebase: validates the location against the server's policy and, for GitHub,
   // downloads it (which can take a while). The answer's id is sent with each question.
@@ -409,6 +410,17 @@ export function createWebApp(deps: WebAppDeps): Express {
     // when the connection is already gone; those few requests share one bucket.
     const login = res.locals.user as string | undefined;
     const visitor = login ? `user:${login.toLowerCase()}` : `ip:${req.ip ?? "unknown"}`;
+    // An anonymous request that came through a proxy (it carries X-Forwarded-For) while no
+    // proxy is trusted: req.ip is then the proxy's address, so every anonymous visitor shares
+    // this one limit. Say so once in the log, wherever the app runs (the demo server also
+    // warns at startup; infra/main.bicep sets TRUST_PROXY_HOPS=1 for the demo).
+    if (!login && !deps.trustProxyHops && req.headers["x-forwarded-for"] && !warnedUntrustedProxy) {
+      warnedUntrustedProxy = true;
+      console.error(
+        "Warning: /api/repo requests arrive through a proxy (X-Forwarded-For) but TRUST_PROXY_HOPS is not set, " +
+          "so all anonymous visitors share one limit on opening codebases. Set TRUST_PROXY_HOPS=1 behind Azure Container Apps ingress.",
+      );
+    }
     const mine = opening.get(visitor) ?? 0;
     if (mine >= maxOpens) {
       return res.status(429).json({ error: "You're already opening a codebase. Wait for it to finish." });

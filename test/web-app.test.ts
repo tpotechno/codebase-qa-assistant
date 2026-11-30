@@ -672,3 +672,26 @@ test("signed-in users get their own /api/repo limit, separate from addresses", a
   assert.equal((await ann).status, 200);
   assert.equal((await bob).status, 200);
 });
+
+test("a proxied anonymous /api/repo request without TRUST_PROXY_HOPS logs one warning", async (t) => {
+  const logged: string[] = [];
+  const realError = console.error;
+  console.error = (...args: unknown[]) => void logged.push(args.map(String).join(" "));
+  t.after(() => (console.error = realError));
+  const warnings = () => logged.filter((l) => /TRUST_PROXY_HOPS is not set/.test(l)).length;
+
+  const g = gatedRepos();
+  g.open(); // opens finish at once
+  const untrusted = await startApp({ repos: g.repos });
+  t.after(() => new Promise((r) => untrusted.server.close(r)));
+  assert.equal((await openRepo(untrusted.base)).status, 200);
+  assert.equal(warnings(), 0, "a direct request (no proxy) says nothing");
+  await openRepo(untrusted.base, { "X-Forwarded-For": "203.0.113.7" });
+  await openRepo(untrusted.base, { "X-Forwarded-For": "203.0.113.8" });
+  assert.equal(warnings(), 1, "warned once, not per request");
+
+  const trusted = await startApp({ repos: g.repos, trustProxyHops: 1 });
+  t.after(() => new Promise((r) => trusted.server.close(r)));
+  await openRepo(trusted.base, { "X-Forwarded-For": "203.0.113.9" });
+  assert.equal(warnings(), 1, "no warning when the proxy is trusted");
+});
