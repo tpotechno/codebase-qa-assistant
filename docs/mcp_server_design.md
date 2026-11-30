@@ -79,7 +79,7 @@ MCP addresses all three: it defines a standard contract for listing and calling 
 | Tool | Input | Returns |
 |---|---|---|
 | `search_code` | `query`, `k` (1–25), `path_glob` | Up to k hits as file:line with one line of context on each side |
-| `read_file` | `path`, `start`, `end` | Numbered lines, at most 200 per call, with a hint to page further; refuses paths outside the repo, including through symlinks (a real-path check, added in Phase 6) |
+| `read_file` | `path`, `start`, `end` | Numbered lines, at most 200 per call, with a hint to page further; refuses paths outside the repo, including through symlinks (a real-path check, added in Phase 6); since Phase 6 also refuses anything that isn't a regular file (folders, pipes, devices) and files over 10 MB |
 | `search_docs` | `query`, `k` (1–10) | Ranked documentation passages, each with file:line, heading path, and score |
 
 ## 4. How it works

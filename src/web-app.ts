@@ -141,6 +141,19 @@ function openStream(req: Request, res: Response, timeoutMs: number) {
   return { send, fail, end, abort };
 }
 
+type Stream = ReturnType<typeof openStream>;
+
+/**
+ * Report a failure on an SSE route: on the stream if it opened, otherwise (opening it threw)
+ * as a plain 500, if nothing was sent yet. The cause is logged, not shown.
+ */
+function failStream(res: Response, stream: Stream | undefined, e: unknown): void {
+  if (stream) return stream.fail(e);
+  console.error(`Could not open the response stream: ${(e as Error).message}`);
+  if (!res.headersSent) res.status(500).json({ error: "Could not start the response." });
+  else res.end();
+}
+
 /**
  * Cross-site protection for a server that spends money on the user's behalf:
  * - Host must be one of ours (blocks DNS rebinding).
@@ -437,9 +450,13 @@ export function createWebApp(deps: WebAppDeps): Express {
     }
 
     const release = chosen?.release;
-    const { send, fail, end, abort } = openStream(req, res, runTimeoutMs);
+    // Everything after the run slot and the hold are taken is inside the try, opening the
+    // stream included, so the finally always releases both, whatever throws.
+    let stream: Stream | undefined;
     let tools: ToolProvider | undefined;
     try {
+      stream = openStream(req, res, runTimeoutMs);
+      const { send, abort } = stream;
       tools = await deps.openTools(repoId);
       const result = await untilAborted(runAgent(parsed.data.question, {
         repoLabel: (chosen?.info ?? deps.repos?.defaultRepo())?.label,
@@ -453,11 +470,11 @@ export function createWebApp(deps: WebAppDeps): Express {
       }), abort.signal);
       send("done", { answer: result.answer, turns: result.turns, toolCalls: result.toolCalls, usage: result.usage });
     } catch (e) {
-      fail(e);
+      failStream(res, stream, e);
     } finally {
       await tools?.close().catch(() => {});
       release?.();
-      end();
+      stream?.end();
       activeRuns--; // released last, so the cap counts the MCP connection too
     }
   });
@@ -473,8 +490,11 @@ export function createWebApp(deps: WebAppDeps): Express {
     }
     if (!claimRun(res)) return;
 
-    const { send, fail, end, abort } = openStream(req, res, runTimeoutMs);
+    // As in /api/ask: the stream is opened inside the try, so the run slot is always freed.
+    let stream: Stream | undefined;
     try {
+      stream = openStream(req, res, runTimeoutMs);
+      const { send, abort } = stream;
       // Read the PR first: validates it exists and pins the commit the review is based on.
       // fresh: start from the PR's current head, not a cached snapshot, or posting would be
       // refused as "new commits" for a review that really did see the latest code.
@@ -499,9 +519,9 @@ export function createWebApp(deps: WebAppDeps): Express {
         headSha: pr.headSha,
       });
     } catch (e) {
-      fail(e);
+      failStream(res, stream, e);
     } finally {
-      end();
+      stream?.end();
       activeRuns--;
     }
   });

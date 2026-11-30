@@ -694,3 +694,44 @@ test("a cancelled download waiting for a slot leaves the queue", async (t) => {
   holder.abort();
   assert.equal(await main, 499);
 });
+
+// ---------- fourth review: commit ids, id cap order, git's environment ----------
+
+test("a full commit id is refused up front; short hex can still be a branch", () => {
+  const sha1 = "a".repeat(40);
+  assert.throws(() => parseLocation(`acme/widgets@${sha1}`), (e) => e instanceof RepoError && e.status === 400 && /is a commit id/.test(e.message));
+  assert.throws(() => parseLocation(`https://github.com/acme/widgets/tree/${"B".repeat(64)}`), /is a commit id/);
+  assert.deepEqual(parseLocation("acme/widgets@abc1234"), { kind: "github", owner: "acme", repo: "widgets", ref: "abc1234" });
+});
+
+test("the id cap drops the least recently used id, not the oldest one", async (t) => {
+  const base = await tempDir(t, "cqa-ids-");
+  const [a, b, c] = ["a", "b", "c"].map((n) => path.join(base, n));
+  for (const d of [a, b, c]) await fs.mkdir(d);
+  const repos = new RepoRegistry({ defaultRoot: base, policy: policy(base), github: gh(), maxIds: 2 });
+  const idA = (await repos.resolve(a)).id!;
+  const idB = (await repos.resolve(b)).id!;
+  assert.ok(await repos.rootFor(idA)); // a is used again: b is now the least recently used
+  await repos.resolve(c); // over the cap: b goes
+  assert.ok(await repos.rootFor(idA), "the recently used id is kept");
+  assert.equal(await repos.rootFor(idB), undefined, "the least recently used id is dropped");
+});
+
+test("git keeps the CA-bundle, proxy and Windows folder variables, and nothing secret", async (t) => {
+  const cache = await tempDir(t, "cqa-env-");
+  const keep = { SSL_CERT_FILE: "/etc/ssl/corp.pem", GIT_SSL_CAINFO: "/etc/ssl/corp.pem", ALL_PROXY: "http://proxy:3128", LOCALAPPDATA: "C:\\Users\\ann\\AppData\\Local" };
+  const saved = Object.fromEntries(Object.keys(keep).map((k) => [k, process.env[k]]));
+  Object.assign(process.env, keep);
+  process.env.ANTHROPIC_API_KEY ??= "sk-test-not-real";
+  t.after(() => {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+  const git = fakeGit();
+  await new RepoRegistry({ defaultRoot: cache, policy: policy(cache), github: gh(), git: git.run }).resolve("acme/widgets");
+  const { env } = git.calls[0];
+  for (const [k, v] of Object.entries(keep)) assert.equal(env[k], v, k);
+  assert.equal(env.ANTHROPIC_API_KEY, undefined);
+});

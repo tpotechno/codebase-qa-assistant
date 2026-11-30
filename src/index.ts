@@ -41,7 +41,12 @@ if (repoArg) {
     });
     console.error(`Opening ${repoArg}…`);
     const info = await repos.resolve(repoArg);
-    tools = localToolProvider(await repos.rootFor(info.id!));
+    // Hold it for the run (the process ends afterwards, which releases it). If it is
+    // already gone, stop here: localToolProvider(undefined) would quietly fall back to the
+    // built-in repo and answer about the wrong codebase under this one's name.
+    const held = await repos.hold(info.id!);
+    if (!held) throw new Error("it was removed from the cache before the question could start; try again");
+    tools = localToolProvider(held.root);
     repoLabel = info.label;
     console.error(`Repo: ${info.label}${info.sha ? ` (${info.sha.slice(0, 7)})` : ""} (local tools)\n`);
   } catch (e) {

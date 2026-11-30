@@ -4,6 +4,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { execFileSync } from "node:child_process";
 import { isInside, readFile, searchCode, safeResolve, safeResolveReal } from "../src/tools.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -120,4 +121,25 @@ test("read_file refuses to read when the repository root itself can't be resolve
     /^Error: The repository root could not be checked \(ENOENT\); open the codebase again\./,
   );
   await assert.rejects(safeResolveReal(gone, "README.md"), /repository root could not be checked/);
+});
+
+test("read_file refuses files over the size cap, and anything that isn't a regular file", async (t) => {
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), "cqa-big-"));
+  t.after(() => fs.rm(repo, { recursive: true, force: true }));
+  await fs.writeFile(path.join(repo, "huge.txt"), Buffer.alloc(10 * 1024 * 1024 + 1, "a"));
+  await fs.writeFile(path.join(repo, "edge.txt"), Buffer.alloc(10 * 1024 * 1024, "a")); // exactly at the cap
+  await fs.mkdir(path.join(repo, "folder"));
+  assert.match(await readFile({ path: "huge.txt" }, repo), /^Error: "huge\.txt" is 10\.0 MB; read_file reads files up to 10 MB\. Use search_code/);
+  assert.match(await readFile({ path: "edge.txt" }, repo), /^edge\.txt \(lines 1-1 of 1\)/);
+  // A folder: "not a regular file" where it can be opened (POSIX), "could not read" where it can't (Windows).
+  assert.match(await readFile({ path: "folder" }, repo), /^Error: ("folder" is not a regular file|could not read "folder")/);
+});
+
+test("read_file refuses a named pipe at once instead of hanging", { skip: process.platform === "win32" && "no FIFOs on Windows" }, async (t) => {
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), "cqa-fifo-"));
+  t.after(() => fs.rm(repo, { recursive: true, force: true }));
+  // mkfifo comes with every POSIX system; Node has no API for it.
+  execFileSync("mkfifo", [path.join(repo, "pipe")]);
+  // Without a writer, a blocking open would never return; the test would time out.
+  assert.match(await readFile({ path: "pipe" }, repo), /^Error: "pipe" is not a regular file/);
 });

@@ -8,7 +8,7 @@ Codebase Q&A and PR Review Assistant, Phase 6
 | Repository | github.com/tpotechno/codebase-qa-assistant |
 | Version | 0.7.0 (Phase 6) |
 | Date | November 26, 2026 |
-| Status | In review (PR #11); 133 server tests (3 skipped on Windows) and 25 Angular tests passing; all three AI reviews' findings are addressed (section 8) |
+| Status | In review (PR #11); 139 server tests (4 skipped on Windows) and 25 Angular tests passing; all four AI reviews' findings are addressed (section 8) |
 
 PDF version: [repo_selection_design.pdf](repo_selection_design.pdf) · Plan: [repo_selection_plan.md](repo_selection_plan.md) · Earlier phases: [mcp_server_design.md](mcp_server_design.md), [web_ui_design.md](web_ui_design.md), [azure_design.md](azure_design.md)
 
@@ -235,3 +235,19 @@ Three suggestions and three nits:
 | `existsSync` blocked the event loop on every `lookup()` | **Fixed.** `lookup`, `hold` and `rootFor` are async (`fs.stat`), and re-check the id after the stat. `hold` now returns the root and info with `release`, so `/api/ask` checks and holds in one step. |
 | A shared download ignored the caller's abort, and `/api/repo` had no per-user limit | **Fixed.** `/api/repo` passes a signal that fires when the client disconnects. Each request follows the shared download; when the last one leaves, git is stopped and its slot or queue place is freed. Each visitor (by login, or by address with `TRUST_PROXY_HOPS`) may have two opens in progress, so a cancel-and-retry isn't refused. The demo's Bicep sets `TRUST_PROXY_HOPS=1`. Tested: a lone cancel stops git and frees the slot, one cancel doesn't stop a download someone else needs, a cancelled wait leaves the queue, the visitor limit, forwarded addresses trusted only when configured, and a disconnect freeing the visitor's place. |
 | `readFile` recomputed `safeResolve` just for its label | **Fixed.** One check returns both the lexical and the real path; the label uses the lexical one. A test pins that a path through an in-repo link keeps the name that was asked for. |
+
+The demo's `TRUST_PROXY_HOPS=1` was then set in `infra/main.bicep` (see section 5).
+
+### Fourth review
+
+Four suggestions and three nits:
+
+| Finding | Outcome |
+|---|---|
+| The CLI's `rootFor` could return undefined, and `localToolProvider(undefined)` falls back to the built-in repo, so it would answer about the wrong codebase under the chosen one's name | **Fixed.** The CLI holds the codebase for the run (`hold`) and stops with a clear error if it's gone. |
+| A throw from `openStream` (after the hold and run slot were taken, but before the `try`) would leak both | **Fixed** in `/api/ask` and `/api/review`: the stream opens inside the `try`, and a failure to open it is a logged, plain 500. Tested by making `writeHead` throw: the hold and the slot are released and the next question runs. |
+| A full commit id passed the lookup but `git clone --branch` takes only branches and tags, so it failed later as a 502 | **Fixed.** Full SHA-1 or SHA-256 ids are refused up front with a 400 ("enter a branch or tag"). Shorter hex strings are still allowed, since they can be branch names. |
+| `read_file` read whole files with no size cap, and could open a FIFO or device in a local folder | **Fixed.** It opens the file once (non-blocking, so a FIFO can't hang it), checks the handle is a regular file of at most 10 MB, and reads from that handle. Tested: over and at the cap, a folder, and a named pipe (Linux). |
+| The id cap claimed "oldest first" but reuse kept the original position | **Fixed.** Every use and re-registration moves the id to the end, so the cap drops the least recently used. Tested with a cap of two. |
+| git's environment dropped CA-bundle, `ALL_PROXY` and Windows folder variables | **Fixed.** `SSL_CERT_FILE`, `SSL_CERT_DIR`, `GIT_SSL_CAINFO`, `GIT_SSL_CAPATH`, `CURL_CA_BUNDLE`, `ALL_PROXY`, `LOCALAPPDATA`, `APPDATA` and `PROGRAMDATA` pass through; none carry secrets, and git's own config is still ignored. |
+| Without `TRUST_PROXY_HOPS`, anonymous demo visitors share a limit | **Already fixed** in `infra/main.bicep` (`6e3182d`), probably after this review's snapshot. The demo server now also warns at startup when it listens publicly without it. |

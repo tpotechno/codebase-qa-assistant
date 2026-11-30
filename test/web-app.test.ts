@@ -577,3 +577,49 @@ test("closing the page cancels its open and frees the visitor's place", async (t
   g.open();
   assert.equal((await next).status, 200);
 });
+
+test("if opening the answer stream fails, the run slot and the codebase hold are still released", async (t) => {
+  const other = await fs.mkdtemp(path.join(os.tmpdir(), "cqa-web-stream-"));
+  t.after(() => fs.rm(other, { recursive: true, force: true }));
+  const repos = new RepoRegistry({
+    defaultRoot: root,
+    policy: { ...repoPolicyFromEnv("local", {}), cacheDir: path.join(other, ".cache") },
+    github: new GitHubClient({ fetch: gh.fetch }),
+  });
+  let released = 0;
+  const realHold = repos.hold.bind(repos);
+  repos.hold = async (id: string) => {
+    const found = await realHold(id);
+    return found && { ...found, release: () => (released++, found.release()) };
+  };
+  // One run at a time, so a leaked slot would turn the next question into a 429.
+  const app = await startApp({ repos, maxConcurrentRuns: 1 });
+  t.after(() => new Promise((r) => app.server.close(r)));
+  const post = (p: string, body: unknown) =>
+    fetch(app.base + p, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const repo = await (await post("/api/repo", { location: other })).json();
+
+  // Make the next SSE writeHead throw, as a broken socket or a header bug could.
+  const original = http.ServerResponse.prototype.writeHead;
+  let armed = true;
+  http.ServerResponse.prototype.writeHead = function (this: http.ServerResponse, ...args: unknown[]) {
+    if (armed && args[0] === 200 && JSON.stringify(args[1] ?? "").includes("text/event-stream")) {
+      armed = false;
+      throw new Error("writeHead failed");
+    }
+    return (original as (...a: unknown[]) => http.ServerResponse).apply(this, args);
+  } as typeof original;
+  t.after(() => (http.ServerResponse.prototype.writeHead = original));
+
+  const failed = await post("/api/ask", { question: "q", repoId: repo.id });
+  assert.equal(failed.status, 500);
+  assert.deepEqual(await failed.json(), { error: "Could not start the response." });
+  assert.equal(released, 1, "the hold was released");
+
+  // The slot was freed too: the next question runs.
+  anthropicTurns.push({ stop_reason: "end_turn", usage, content: [{ type: "text", text: "ok" }] });
+  const next = await post("/api/ask", { question: "q", repoId: repo.id });
+  assert.equal(next.status, 200);
+  assert.match(await next.text(), /"answer":"ok"/);
+  assert.equal(released, 2);
+});

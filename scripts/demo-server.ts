@@ -98,6 +98,14 @@ const allowedHosts = [`localhost:${port}`, `127.0.0.1:${port}`, ...publicHosts];
 if (bindHost !== "127.0.0.1" && bindHost !== "localhost" && publicHosts.length === 0) {
   console.error(`Listening on ${bindHost} but PUBLIC_HOSTS is empty, so only localhost requests will be answered.`);
 }
+// Public, anonymous and behind a proxy: without TRUST_PROXY_HOPS every visitor shares the
+// proxy's address, so they share one limit on opening codebases. infra/main.bicep sets it.
+if (bindHost !== "127.0.0.1" && bindHost !== "localhost" && !trustProxyHops) {
+  console.error(
+    `Listening on ${bindHost} without TRUST_PROXY_HOPS: behind a proxy, all visitors share one limit on opening codebases. ` +
+      "Set TRUST_PROXY_HOPS=1 behind Azure Container Apps ingress.",
+  );
+}
 
 createWebApp({
   root,

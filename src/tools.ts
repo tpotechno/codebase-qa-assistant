@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import type { FileHandle } from "node:fs/promises";
 import path from "node:path";
 import type Anthropic from "@anthropic-ai/sdk";
 import { searchDocsText } from "./docs.ts";
@@ -19,6 +20,8 @@ const TEXT_EXTS = new Set([
 const MAX_FILES_SCANNED = 5_000;
 const MAX_FILE_BYTES = 512 * 1024;
 const READ_WINDOW = 200;
+/** Largest file read_file will open (it reads the whole file to number its lines). */
+const MAX_READ_BYTES = 10 * 1024 * 1024;
 
 /** Resolve the repo root at call time so tests and callers can change it. */
 export function repoRoot(): string {
@@ -175,11 +178,29 @@ export async function readFile(input: ReadInput, root = repoRoot()): Promise<str
     return `Error: ${(e as Error).message}`;
   }
 
+  // Open once, check what was opened, and read from that same handle, so the checks below
+  // can't be sidestepped by swapping the file between a stat and the read.
+  // O_NONBLOCK: opening a FIFO (named pipe) for reading would otherwise wait for a writer
+  // and hang the tool. It has no effect on regular files. (Windows has no FIFOs or flag.)
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0);
+  let handle: FileHandle | undefined;
   let text: string;
   try {
-    text = await fs.readFile(checked.real, "utf8");
+    handle = await fs.open(checked.real, flags);
+    const stat = await handle.stat();
+    // Only regular files: not folders, devices, sockets or pipes, which a local folder can hold.
+    if (!stat.isFile()) return `Error: "${input.path}" is not a regular file.`;
+    // The file is read whole to number its lines, so very large files are refused rather
+    // than loaded into memory on every call. Repos may be hundreds of MB; source files rarely
+    // pass a few hundred KB.
+    if (stat.size > MAX_READ_BYTES) {
+      return `Error: "${input.path}" is ${(stat.size / 1024 / 1024).toFixed(1)} MB; read_file reads files up to ${MAX_READ_BYTES / 1024 / 1024} MB. Use search_code to find the part you need.`;
+    }
+    text = await handle.readFile("utf8");
   } catch {
     return `Error: could not read "${input.path}".`;
+  } finally {
+    await handle?.close().catch(() => {});
   }
 
   const lines = text.split(/\r?\n/);

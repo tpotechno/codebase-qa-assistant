@@ -183,8 +183,17 @@ function github(owner: string, repo: string, ref?: string): Location {
   if (!OWNER.test(owner) || !REPO.test(repo) || repo === "." || repo === ".." || badRef) {
     throw new RepoError(400, `That doesn't look like a GitHub repository. ${HOW_TO}`);
   }
+  // A full commit id would pass GitHub's lookup but not `git clone --branch`, which takes
+  // only branches and tags, so it would fail later as a vague 502. Say so up front instead.
+  // (A shorter hex string can be a real branch name, so only full ids are refused.)
+  if (ref !== undefined && COMMIT_ID.test(ref)) {
+    throw new RepoError(400, `"${ref}" is a commit id. Enter a branch or tag instead (owner/repo@branch).`);
+  }
   return { kind: "github", owner, repo, ref };
 }
+
+/** A full SHA-1 (40 hex) or SHA-256 (64 hex) commit id. */
+const COMMIT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
 
 /** What the UI is told about a chosen codebase. The cache path of a clone is not exposed. */
 export interface RepoInfo {
@@ -255,10 +264,20 @@ const safeGitConfig = (noHooksDir: string) => [
   "-c", "advice.detachedHead=false",
 ];
 
-/** Environment variables git may inherit; everything else (API keys included) is dropped. */
+/**
+ * Environment variables git may inherit; everything else (API keys included) is dropped.
+ * Besides the basics, this keeps what git needs on Windows (LOCALAPPDATA, APPDATA,
+ * PROGRAMDATA) and behind a corporate proxy or TLS-inspecting firewall: the proxy variables
+ * and the CA-bundle variables git and its TLS library read. None of these carry secrets
+ * the model could reach, and git's own config is still ignored (GIT_CONFIG_GLOBAL/NOSYSTEM).
+ * A setup that needs anything else shows up as "Could not download <repo>: <git's error>".
+ */
 const PASS_THROUGH = new Set([
   "PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR", "HOME", "USERPROFILE",
-  "LANG", "LC_ALL", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+  "LOCALAPPDATA", "APPDATA", "PROGRAMDATA",
+  "LANG", "LC_ALL",
+  "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
+  "SSL_CERT_FILE", "SSL_CERT_DIR", "GIT_SSL_CAINFO", "GIT_SSL_CAPATH", "CURL_CA_BUNDLE",
 ]);
 
 interface Entry {
@@ -285,6 +304,8 @@ export interface RepoRegistryOptions {
   git?: GitRunner;
   /** How long an unused id stays valid. Default 6 hours. */
   idTtlMs?: number;
+  /** Most ids kept at once; the least recently used goes first. Default 200. */
+  maxIds?: number;
   /**
    * How long a GitHub lookup (repo facts plus the branch's commit) is reused. Default 5
    * minutes. Opening the same repo again then costs no API calls, which matters on the
@@ -314,7 +335,7 @@ interface Download {
   followers: number;
 }
 
-const MAX_IDS = 200;
+const MAX_IDS = 200; // default for RepoRegistryOptions.maxIds
 const MAX_LOOKUPS = 100;
 
 /** What GitHub said about a repo and branch, kept briefly by RepoRegistry. */
@@ -329,6 +350,7 @@ export class RepoRegistry {
   private readonly git: GitRunner;
   private readonly now: () => number;
   private readonly idTtlMs: number;
+  private readonly maxIds: number;
   private readonly byId = new Map<string, Entry>();
   private readonly idByRoot = new Map<string, string>();
   private readonly clones = new Map<string, Clone>();
@@ -349,6 +371,7 @@ export class RepoRegistry {
     this.git = opts.git ?? defaultGit;
     this.now = opts.now ?? Date.now;
     this.idTtlMs = opts.idTtlMs ?? 6 * 60 * 60_000;
+    this.maxIds = opts.maxIds ?? MAX_IDS;
     this.lookupTtlMs = opts.lookupTtlMs ?? 5 * 60_000;
     this.watchIntervalMs = opts.watchIntervalMs ?? 1_000;
     this.uid = "uid" in opts ? opts.uid : process.getuid?.();
@@ -395,6 +418,9 @@ export class RepoRegistry {
       return undefined;
     }
     entry.lastUsed = this.now();
+    // Move the id to the end of byId, so the id cap in register drops the least recently used.
+    this.byId.delete(id);
+    this.byId.set(id, entry);
     const clone = this.clones.get(entry.root);
     if (clone) clone.lastUsed = entry.lastUsed; // keeps a clone in use from being evicted first
     if (takeHold) this.holds.set(entry.root, (this.holds.get(entry.root) ?? 0) + 1);
@@ -535,12 +561,15 @@ export class RepoRegistry {
     for (const [id, e] of this.byId) if (now - e.lastUsed >= this.idTtlMs) this.forget(id);
     let id = this.idByRoot.get(root);
     if (!id) {
-      // Oldest first (Map keeps insertion order); a generous cap, it only bounds memory.
-      while (this.byId.size >= MAX_IDS) this.forget(this.byId.keys().next().value!);
+      // Least recently used first: Map keeps insertion order, and every use moves an id to
+      // the end (here and in find), so the first key is the one unused longest. A generous
+      // cap; it only bounds memory.
+      while (this.byId.size >= this.maxIds) this.forget(this.byId.keys().next().value!);
       id = randomUUID();
       this.idByRoot.set(root, id);
     }
     const full: RepoInfo = { ...info, id };
+    this.byId.delete(id); // re-inserted below, at the end: most recently used
     this.byId.set(id, { info: full, root, lastUsed: now });
     return full;
   }

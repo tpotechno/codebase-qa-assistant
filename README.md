@@ -24,7 +24,7 @@ An agentic assistant built on the Claude API that answers questions about a code
 | Tool | What it does |
 |---|---|
 | `search_code` | Case-insensitive search across text files; returns `file:line` hits with context, capped at `k` |
-| `read_file` | Reads a file with line numbers, 200 lines per call; refuses any path outside the repo root |
+| `read_file` | Reads a file with line numbers, 200 lines per call; refuses any path outside the repo root, anything that isn't a regular file, and files over 10 MB |
 | `search_docs` | Retrieval over READMEs, design docs, and ADRs: heading-aware chunking + BM25 ranking, returns cited passages |
 | `get_pr` | A GitHub PR's title, description, author, branches, head commit, and changed files with line counts |
 | `get_pr_diff` | The PR diff with new-file line numbers in a gutter, paged at ~24k characters; one file at a time with `path`. Lockfiles and minified bundles are collapsed unless requested by `path` |
