@@ -152,6 +152,8 @@ export type Location =
 const OWNER = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
 const REPO = /^[A-Za-z0-9._-]{1,100}$/;
 const REF = /^[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}$/;
+/** A full SHA-1 (40 hex) or SHA-256 (64 hex) commit id, refused as a ref (see github()). */
+const COMMIT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
 const GITHUB_URL =
   /^(?:https?:\/\/)?(?:www\.)?github\.com\/([^/\s]+)\/([^/\s?#]+?)(?:\.git)?(?:\/tree\/([^\s?#]+?))?\/?(?:[?#].*)?$/i;
 const SHORTHAND = /^([^/\s@\\]+)\/([^/\s@\\]+?)(?:\.git)?(?:@(\S+))?$/;
@@ -191,9 +193,6 @@ function github(owner: string, repo: string, ref?: string): Location {
   }
   return { kind: "github", owner, repo, ref };
 }
-
-/** A full SHA-1 (40 hex) or SHA-256 (64 hex) commit id. */
-const COMMIT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
 
 /** What the UI is told about a chosen codebase. The cache path of a clone is not exposed. */
 export interface RepoInfo {

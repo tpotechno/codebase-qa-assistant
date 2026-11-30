@@ -191,6 +191,13 @@ test("the token goes to git as a header in the environment, never in arguments; 
   assert.equal(env.GIT_CONFIG_KEY_0, "http.https://github.com/.extraheader");
   assert.equal(env.GIT_CONFIG_VALUE_0, `Authorization: Basic ${Buffer.from("x-access-token:ghp_secret").toString("base64")}`);
   assert.equal(env.GIT_TERMINAL_PROMPT, "0");
+  // git's own config is ignored: no system file, and the "global" file is an empty one the
+  // registry writes in its cache (a real file, so it works on Windows as well as POSIX).
+  // HOME and the Windows profile folders pass through, so this is what keeps the machine's
+  // credential helpers, aliases and hooks out.
+  assert.equal(env.GIT_CONFIG_NOSYSTEM, "1");
+  assert.equal(env.GIT_CONFIG_GLOBAL, path.join(cache, ".empty-gitconfig"));
+  assert.equal(await fs.readFile(env.GIT_CONFIG_GLOBAL!, "utf8"), "");
   assert.equal(env.ANTHROPIC_API_KEY, undefined);
   assert.equal(env.GITHUB_TOKEN, undefined);
 });

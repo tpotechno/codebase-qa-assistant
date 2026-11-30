@@ -461,7 +461,6 @@ export function createWebApp(deps: WebAppDeps): Express {
       return;
     }
 
-    const release = chosen?.release;
     // Everything after the run slot and the hold are taken is inside the try, opening the
     // stream included, so the finally always releases both, whatever throws.
     let stream: Stream | undefined;
@@ -485,7 +484,7 @@ export function createWebApp(deps: WebAppDeps): Express {
       failStream(res, stream, e);
     } finally {
       await tools?.close().catch(() => {});
-      release?.();
+      chosen?.release(); // called on the object, as on the early return above
       stream?.end();
       activeRuns--; // released last, so the cap counts the MCP connection too
     }

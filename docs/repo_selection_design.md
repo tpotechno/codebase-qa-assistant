@@ -261,3 +261,12 @@ Two suggestions and a nit:
 | The lookup cache lowercased the whole key, ref included, so `@Main` and `@main` (different branches) shared an entry for five minutes | **Fixed.** Only owner and repo are lowercased (GitHub treats them case-insensitively); the ref is kept as typed. Tested: other casing of owner/repo reuses the lookup, a ref differing only in case is looked up again. Checked by restoring the old key: the test fails. |
 | A rejection from `hold()` in `/api/ask` wasn't caught | **Fixed.** Express 5 (which this project uses) would have answered with its default 500, not hung, but the route now catches it and answers a plain JSON 500. Tested, along with the path where the run limit refuses the question after the hold was taken (the hold is released). |
 | Logins and addresses shared one key space for the per-visitor limit | **Fixed.** Keys are `user:<login>` (lowercased, as GitHub logins are case-insensitive) and `ip:<address>`. Tested: two signed-in users from one address each get their own limit. |
+
+### Sixth review
+
+| Finding | Outcome |
+|---|---|
+| No test that git's own config is ignored | **Added.** The git-environment test now asserts `GIT_CONFIG_NOSYSTEM=1` and that `GIT_CONFIG_GLOBAL` is the registry's empty file (a real file, so it works on Windows). Secrets were already asserted absent. |
+| `release` pulled off the hold object; `COMMIT_ID` declared below its use | **Tidied** (consistency and readability only). |
+| The symlink swap window in `read_file` for local folders | **No change.** Using it needs write access to a folder the person chose on their own machine at the exact moment of the read; clones have no symlinks. A second `realpath` or `O_NOFOLLOW` (last component only) wouldn't close it fully. Dangling and looping links are already tested. |
+| Anonymous demo visitors share a limit without `TRUST_PROXY_HOPS`; add a global cap | **Already in place.** `infra/main.bicep` sets it, the demo warns at startup without it, and the registry's slot and queue limits are the global cap. |
