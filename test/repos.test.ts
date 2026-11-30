@@ -735,3 +735,22 @@ test("git keeps the CA-bundle, proxy and Windows folder variables, and nothing s
   for (const [k, v] of Object.entries(keep)) assert.equal(env[k], v, k);
   assert.equal(env.ANTHROPIC_API_KEY, undefined);
 });
+
+// ---------- fifth review: case in the lookup cache ----------
+
+test("the lookup cache ignores case in owner/repo but not in the branch", async (t) => {
+  const cache = await tempDir(t, "cqa-case-");
+  const fake = fakeGitHub();
+  const repos = new RepoRegistry({ defaultRoot: cache, policy: policy(cache), github: new GitHubClient({ fetch: fake.fetch }), git: fakeGit().run });
+  assert.equal((await repos.resolve("acme/widgets@main")).sha, HEAD_SHA);
+  const afterMain = fake.requests.length;
+
+  // Same repo in other letter case: GitHub treats it as the same, so the cached lookup is used.
+  await repos.resolve("ACME/Widgets@main");
+  assert.equal(fake.requests.length, afterMain, "owner/repo case doesn't matter");
+
+  // "Main" is a different branch from "main" (and doesn't exist in the fake). Sharing the
+  // cache entry would have opened main's commit under the label "Main"; it is looked up.
+  await assert.rejects(repos.resolve("acme/widgets@Main"), (e: RepoError) => e.status === 404 && /"Main" not found/.test(e.message));
+  assert.ok(fake.requests.length > afterMain, "a ref differing only in case is looked up again");
+});

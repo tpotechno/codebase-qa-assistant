@@ -172,7 +172,7 @@ Locally, settings come from `.env` (copy `.env.example`). Values in `.env` overr
 |---|---|
 | Install | `npm install`, then `npm run web:install` |
 | Typecheck the backend | `npm run typecheck` |
-| Backend tests (139; 4 skip on Windows) | `npm test`; one file: `npx tsx --test test/tools.test.ts` |
+| Backend tests (142; 4 skip on Windows) | `npm test`; one file: `npx tsx --test test/tools.test.ts` |
 | Web tests (25) | `npm run web:test` |
 | Build the UI | `npm run web:build` |
 | Ask | `npm run ask -- "question"`; another codebase: `npm run ask -- --repo <folder or owner/repo> "question"` |

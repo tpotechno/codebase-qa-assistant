@@ -404,7 +404,11 @@ export function createWebApp(deps: WebAppDeps): Express {
     // one visitor asking for many repos at once can't take them all. Two (not one), so a
     // person who cancels and immediately retries isn't refused while the first request is
     // still winding down.
-    const visitor = (res.locals.user as string | undefined) ?? req.ip ?? "unknown";
+    // Logins and addresses are kept apart by prefix, so no login can ever share a bucket with
+    // an address, whatever a future sign-in method allows in names. req.ip is undefined only
+    // when the connection is already gone; those few requests share one bucket.
+    const login = res.locals.user as string | undefined;
+    const visitor = login ? `user:${login.toLowerCase()}` : `ip:${req.ip ?? "unknown"}`;
     const mine = opening.get(visitor) ?? 0;
     if (mine >= maxOpens) {
       return res.status(429).json({ error: "You're already opening a codebase. Wait for it to finish." });
@@ -440,7 +444,15 @@ export function createWebApp(deps: WebAppDeps): Express {
     // check also takes a hold for the whole run, so a download for someone else can't evict
     // its clone while this question is still reading it (released in finally, or below).
     const { repoId } = parsed.data;
-    const chosen = repoId ? await deps.repos?.hold(repoId) : undefined;
+    let chosen: Awaited<ReturnType<RepoRegistry["hold"]>>;
+    try {
+      chosen = repoId ? await deps.repos?.hold(repoId) : undefined;
+    } catch (e) {
+      // hold() only stats a folder, but if that ever throws, answer plainly rather than
+      // leaving it to the framework's default error page. Nothing is held yet.
+      console.error(`Checking the chosen codebase failed: ${(e as Error).message}`);
+      return res.status(500).json({ error: "Could not check that codebase." });
+    }
     if (repoId && !chosen) {
       return res.status(404).json({ error: "That codebase is no longer open. Load it again." });
     }

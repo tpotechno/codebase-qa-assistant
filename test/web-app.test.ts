@@ -623,3 +623,52 @@ test("if opening the answer stream fails, the run slot and the codebase hold are
   assert.match(await next.text(), /"answer":"ok"/);
   assert.equal(released, 2);
 });
+
+// ---------- fifth review: /api/ask's hold, and visitor keys ----------
+
+test("/api/ask releases the hold when the run limit refuses it, and answers 500 if checking fails", async (t) => {
+  let held = 0;
+  let released = 0;
+  const repos = {
+    choice: { local: true, github: true },
+    hold: async (id: string) => {
+      if (id === "00000000-0000-4000-8000-00000000000e") throw new Error("EIO: i/o error, stat");
+      held++;
+      return { root, info: { id, name: "x", label: "x", kind: "local" }, release: () => released++ };
+    },
+    defaultRepo: () => ({ id: null, name: "x", label: "x", kind: "builtin" }),
+  } as unknown as RepoRegistry;
+  // No runs allowed, so every question is refused by the run limit after the hold is taken.
+  const app = await startApp({ repos, maxConcurrentRuns: 0 });
+  t.after(() => new Promise((r) => app.server.close(r)));
+  const ask = (repoId: string) =>
+    fetch(`${app.base}/api/ask`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ question: "q", repoId }) });
+
+  const busy = await ask("00000000-0000-4000-8000-000000000001");
+  assert.equal(busy.status, 429);
+  assert.equal(held, 1);
+  assert.equal(released, 1, "the refused run released its hold");
+
+  const broken = await ask("00000000-0000-4000-8000-00000000000e");
+  assert.equal(broken.status, 500);
+  assert.deepEqual(await broken.json(), { error: "Could not check that codebase." });
+  assert.equal(released, 1, "nothing was held, so nothing to release");
+});
+
+test("signed-in users get their own /api/repo limit, separate from addresses", async (t) => {
+  const g = gatedRepos();
+  const principal = (login: string) =>
+    Buffer.from(JSON.stringify({ auth_typ: "github", claims: [{ typ: "urn:github:login", val: login }] })).toString("base64");
+  const app = await startApp({ repos: g.repos, maxOpensPerVisitor: 1, allowedUsers: ["ann", "bob"] });
+  t.after(() => new Promise((r) => app.server.close(r)));
+  const as = (login: string) => ({ "X-MS-CLIENT-PRINCIPAL": principal(login) });
+
+  const ann = openRepo(app.base, as("ann"));
+  const bob = openRepo(app.base, as("bob")); // same address, different user: not blocked
+  await until(() => g.signals.length === 2);
+  const annAgain = await openRepo(app.base, as("ANN")); // logins are case-insensitive
+  assert.equal(annAgain.status, 429);
+  g.open();
+  assert.equal((await ann).status, 200);
+  assert.equal((await bob).status, 200);
+});

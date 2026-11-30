@@ -525,7 +525,10 @@ export class RepoRegistry {
    * aren't cached.
    */
   private lookupGitHub(loc: { owner: string; repo: string; ref?: string }): Promise<Lookup> {
-    const key = `${loc.owner}/${loc.repo}@${loc.ref ?? ""}`.toLowerCase();
+    // GitHub treats owner and repo names case-insensitively, so those are lowercased; branch
+    // and tag names are case-sensitive (Main and main can both exist), so the ref is kept
+    // exactly as typed. Otherwise one would be served the other's commit for the TTL.
+    const key = `${`${loc.owner}/${loc.repo}`.toLowerCase()}@${loc.ref ?? ""}`;
     const now = this.now();
     const hit = this.lookups.get(key);
     if (hit && now - hit.at < this.lookupTtlMs) return hit.lookup;

@@ -8,7 +8,7 @@ Codebase Q&A and PR Review Assistant, Phase 6
 | Repository | github.com/tpotechno/codebase-qa-assistant |
 | Version | 0.7.0 (Phase 6) |
 | Date | November 26, 2026 |
-| Status | In review (PR #11); 139 server tests (4 skipped on Windows) and 25 Angular tests passing; all four AI reviews' findings are addressed (section 8) |
+| Status | In review (PR #11); 142 server tests (4 skipped on Windows) and 25 Angular tests passing; all five AI reviews' findings are addressed (section 8) |
 
 PDF version: [repo_selection_design.pdf](repo_selection_design.pdf) · Plan: [repo_selection_plan.md](repo_selection_plan.md) · Earlier phases: [mcp_server_design.md](mcp_server_design.md), [web_ui_design.md](web_ui_design.md), [azure_design.md](azure_design.md)
 
@@ -251,3 +251,13 @@ Four suggestions and three nits:
 | The id cap claimed "oldest first" but reuse kept the original position | **Fixed.** Every use and re-registration moves the id to the end, so the cap drops the least recently used. Tested with a cap of two. |
 | git's environment dropped CA-bundle, `ALL_PROXY` and Windows folder variables | **Fixed.** `SSL_CERT_FILE`, `SSL_CERT_DIR`, `GIT_SSL_CAINFO`, `GIT_SSL_CAPATH`, `CURL_CA_BUNDLE`, `ALL_PROXY`, `LOCALAPPDATA`, `APPDATA` and `PROGRAMDATA` pass through; none carry secrets, and git's own config is still ignored. |
 | Without `TRUST_PROXY_HOPS`, anonymous demo visitors share a limit | **Already fixed** in `infra/main.bicep` (`6e3182d`), probably after this review's snapshot. The demo server now also warns at startup when it listens publicly without it. |
+
+### Fifth review
+
+Two suggestions and a nit:
+
+| Finding | Outcome |
+|---|---|
+| The lookup cache lowercased the whole key, ref included, so `@Main` and `@main` (different branches) shared an entry for five minutes | **Fixed.** Only owner and repo are lowercased (GitHub treats them case-insensitively); the ref is kept as typed. Tested: other casing of owner/repo reuses the lookup, a ref differing only in case is looked up again. Checked by restoring the old key: the test fails. |
+| A rejection from `hold()` in `/api/ask` wasn't caught | **Fixed.** Express 5 (which this project uses) would have answered with its default 500, not hung, but the route now catches it and answers a plain JSON 500. Tested, along with the path where the run limit refuses the question after the hold was taken (the hold is released). |
+| Logins and addresses shared one key space for the per-visitor limit | **Fixed.** Keys are `user:<login>` (lowercased, as GitHub logins are case-insensitive) and `ip:<address>`. Tested: two signed-in users from one address each get their own limit. |
